@@ -536,6 +536,987 @@ test "unix-stream operations fail ENOSYS and credentials return None on windows 
         assert connect_code("/tmp/b2_unix_unsupported") == std.os.ENOSYS
         assert pair_code(false) == std.os.ENOSYS
         assert pair_code(true) == std.os.ENOSYS
+        let dummy: std.os.Fd = std.os.from_raw(0i32)
+        let msg: [u8; 1] = [65u8]
+        let empty_fds: [std.os.BorrowedFd; 0] = []
+        assert send_with_fds_err(dummy, msg, empty_fds) == .Some(std.os.ENOSYS)
+        let into: std.bytes.Bytes = std.bytes.Bytes.new()
+        let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer drain_fds(move fds)
+        assert recv_with_fds_err(dummy, mut into, mut fds, 8u64, 1u64) == .Some(std.os.ENOSYS)
+        let _ = std.os.into_raw(move dummy)
+    }
+}
+
+// ============================================================================
+// Live kernel `SCM_RIGHTS` descriptor transfer tests
+// ============================================================================
+
+/// POSIX `F_DUPFD_CLOEXEC`: `1030` on Linux, `67` on macOS.
+priv const TEST_F_DUPFD_CLOEXEC: i32 = if std.os.linux() { 1030i32 } else { 67i32 };
+
+priv fn drain_fds(move fds: Vec<std.os.Fd>) needs { std.os.Libc } {
+    Vec.drain_with(move fds) { move fd => std.os.close_quiet(move fd) }
+}
+
+priv fn make_cloexec_pipe() -> (std.os.Fd, std.os.Fd) needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    let pair: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+    let _ = std.sys.ProcSys.pipe(mut pair)?
+    let r: std.os.Fd = std.os.from_raw(pair.read)
+    let w: std.os.Fd = std.os.from_raw(pair.write)
+    let setup_err: Option<i32> = try {
+        let _ = std.os.Libc.fcntl(pair.read, std.os.F_SETFD, std.os.FD_CLOEXEC)?
+        let _ = std.os.Libc.fcntl(pair.write, std.os.F_SETFD, std.os.FD_CLOEXEC)?
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(code),
+    }
+    if setup_err is .Some(code) {
+        std.os.close_quiet(move r)
+        std.os.close_quiet(move w)
+        fail std.os.Errno { code }
+    }
+    (move r, move w)
+}
+
+/// True iff all read ends of pipe `w` are closed (`POLLERR` on Linux / `POLLHUP` on Darwin).
+priv fn pipe_write_is_broken(w: std.os.BorrowedFd) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let pfd: std.os.PollBatch = std.os.poll_batch(w.raw_fd(), std.os.POLLOUT)
+    let _ = std.os.Libc.poll(mut pfd, std.ffi.CNfds.from_u64(1u64), 0i32)?
+    (pfd.items[0].revents & (std.os.POLLERR | std.os.POLLHUP)) != 0i16
+}
+
+priv fn read_borrowed_exact(fd: std.os.BorrowedFd, want: u64) -> str needs { std.os.Libc } fails { std.os.Errno, std.Malformed } {
+    let buf: Vec<u8> = Vec.filled<u8>(want, 0u8)
+    let got: u64 = 0u64
+    while got < want {
+        let n: u64 = fd.read(mut buf.items.slice_mut(got, want))?
+        if n == 0u64 { break }
+        got += n
+    }
+    std.text.from_utf8_slice(buf.view_of()[0u64..got])?
+}
+
+priv fn send_with_fds_err(
+    fd: std.os.Fd,
+    bytes: [u8],
+    fds: [std.os.BorrowedFd],
+) -> Option<i32> needs { std.os.Libc } {
+    try {
+        let _ = std.os.unix_send_with_fds(fd, bytes, fds)?
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(code),
+    }
+}
+
+priv fn recv_with_fds_err(
+    fd: std.os.Fd,
+    mut into: std.bytes.Bytes,
+    mut fds: Vec<std.os.Fd>,
+    max_bytes: u64,
+    max_fds: u64,
+) -> Option<i32> needs { std.os.Libc } {
+    try {
+        let _ = std.os.unix_recv_with_fds(fd, mut into, mut fds, max_bytes, max_fds)?
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(code),
+    }
+}
+
+priv fn probe_lowest_free_fd() -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    let raw: i32 = std.os.Libc.fcntl(0i32, TEST_F_DUPFD_CLOEXEC, 0i32)?
+    std.os.close_quiet(std.os.from_raw(raw))
+    raw
+}
+
+priv fn count_proc_self_fds() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("/proc/self/fd")?
+    entries.len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_send_recv_rights(
+    tx: std.os.Fd,
+    rx: std.os.Fd,
+    payload: [u8],
+    send_fds: [std.os.BorrowedFd],
+    mut into: std.bytes.Bytes,
+    mut recv_fds: Vec<std.os.Fd>,
+) -> (u64, u64) needs { std.os.Libc } fails { std.os.Errno } {
+    let sent: u64 = std.os.unix_send_with_fds(tx, payload, send_fds)?
+    let got: u64 = std.os.unix_recv_with_fds(rx, mut into, mut recv_fds, payload.len(), 4u64)?
+    (sent, got)
+}
+
+test "unix_send_with_fds and unix_recv_with_fds round-trip 0, 1, multiple distinct, duplicate, and UNIX_MAX_RIGHTS FDs" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc, std.sys.ProcSys } {
+        let (tx, rx): (std.os.Fd, std.os.Fd) = std.os.unix_pair()?
+        defer std.os.close_quiet(move tx)
+        defer std.os.close_quiet(move rx)
+
+        // 1. 0 FDs (bytes only).
+        let p0: Vec<u8> = std.bytes.of_str("zero")
+        let empty_bfd: [std.os.BorrowedFd; 0] = []
+        assert std.os.unix_send_with_fds(tx, p0.view_of(), empty_bfd)? == 4u64
+        let into0: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        let fds0: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer drain_fds(move fds0)
+        assert std.os.unix_recv_with_fds(rx, mut into0, mut fds0, 16u64, 4u64)? == 4u64
+        assert into0.to_str_range(0u64, into0.len())? == "zero"
+        assert fds0.len_linear() == 0u64
+
+        // 2. 1 FD + sender's borrowed FD remains open and usable after send.
+        let (r1, w1): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+        defer std.os.close_quiet(move r1)
+        defer std.os.close_quiet(move w1)
+        std.os.write_all(w1, std.bytes.of_str("one").view_of())?
+        let b1: [u8; 1] = ['1']
+        assert std.os.unix_send_with_fds(tx, b1, [r1.borrow()])? == 1u64
+        let into1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+        let fds1: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer drain_fds(move fds1)
+        assert std.os.unix_recv_with_fds(rx, mut into1, mut fds1, 8u64, 4u64)? == 1u64
+        assert into1.to_str_range(0u64, 1u64)? == "1"
+        assert fds1.len_linear() == 1u64
+        assert fd_is_cloexec(fds1.view_linear()[0].borrow().raw_fd())?
+        assert fds1.view_linear()[0].borrow().raw_fd() != r1.borrow().raw_fd()
+        assert read_borrowed_exact(fds1.view_linear()[0].borrow(), 3u64)? == "one"
+        // Confirm sender's borrowed r1 is still open and readable.
+        std.os.write_all(w1, std.bytes.of_str("still").view_of())?
+        assert read_borrowed_exact(r1.borrow(), 5u64)? == "still"
+
+        // 3. Multiple distinct FDs carrying distinct data -> exact identity & FIFO order.
+        let (pa_r, pa_w): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+        defer std.os.close_quiet(move pa_r)
+        defer std.os.close_quiet(move pa_w)
+        let (pb_r, pb_w): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+        defer std.os.close_quiet(move pb_r)
+        defer std.os.close_quiet(move pb_w)
+        let (pc_r, pc_w): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+        defer std.os.close_quiet(move pc_r)
+        defer std.os.close_quiet(move pc_w)
+        let (pd_r, pd_w): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+        defer std.os.close_quiet(move pd_r)
+        defer std.os.close_quiet(move pd_w)
+        std.os.write_all(pa_w, std.bytes.of_str("alpha").view_of())?
+        std.os.write_all(pb_w, std.bytes.of_str("beta!").view_of())?
+        std.os.write_all(pc_w, std.bytes.of_str("gamma").view_of())?
+        std.os.write_all(pd_w, std.bytes.of_str("delta").view_of())?
+        let m_bytes: Vec<u8> = std.bytes.of_str("four")
+        assert std.os.unix_send_with_fds(tx, m_bytes.view_of(), [pa_r.borrow(), pb_r.borrow(), pc_r.borrow(), pd_r.borrow()])? == 4u64
+        let into_m: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        let fds_m: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer drain_fds(move fds_m)
+        assert std.os.unix_recv_with_fds(rx, mut into_m, mut fds_m, 16u64, 4u64)? == 4u64
+        assert into_m.to_str_range(0u64, 4u64)? == "four"
+        assert fds_m.len_linear() == 4u64
+        for i in 0u64..4u64 { assert fd_is_cloexec(fds_m.view_linear()[i].borrow().raw_fd())? }
+        assert read_borrowed_exact(fds_m.view_linear()[0].borrow(), 5u64)? == "alpha"
+        assert read_borrowed_exact(fds_m.view_linear()[1].borrow(), 5u64)? == "beta!"
+        assert read_borrowed_exact(fds_m.view_linear()[2].borrow(), 5u64)? == "gamma"
+        assert read_borrowed_exact(fds_m.view_linear()[3].borrow(), 5u64)? == "delta"
+
+        // 4. Duplicate borrowed FD `[r.borrow(), r.borrow()]` -> two distinct received FDs sharing open file description.
+        let (dup_r, dup_w): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+        defer std.os.close_quiet(move dup_r)
+        defer std.os.close_quiet(move dup_w)
+        std.os.write_all(dup_w, std.bytes.of_str("XY").view_of())?
+        let dup_msg: [u8; 1] = ['d']
+        assert std.os.unix_send_with_fds(tx, dup_msg, [dup_r.borrow(), dup_r.borrow()])? == 1u64
+        let into_d: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+        let fds_d: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer drain_fds(move fds_d)
+        assert std.os.unix_recv_with_fds(rx, mut into_d, mut fds_d, 8u64, 4u64)? == 1u64
+        assert fds_d.len_linear() == 2u64
+        let d0: i32 = fds_d.view_linear()[0].borrow().raw_fd()
+        let d1: i32 = fds_d.view_linear()[1].borrow().raw_fd()
+        assert d0 != d1 && d0 != dup_r.borrow().raw_fd() && d1 != dup_r.borrow().raw_fd()
+        assert fd_is_cloexec(d0)? && fd_is_cloexec(d1)?
+        assert read_borrowed_exact(fds_d.view_linear()[0].borrow(), 1u64)? == "X"
+        assert read_borrowed_exact(fds_d.view_linear()[1].borrow(), 1u64)? == "Y"
+
+        // 5. Maximum batch `UNIX_MAX_RIGHTS` (253) FDs in one send/recv round-trip.
+        let batch: Vec<std.os.BorrowedFd> = Vec.with_capacity<std.os.BorrowedFd>(std.os.UNIX_MAX_RIGHTS)
+        for _ in 0u64..std.os.UNIX_MAX_RIGHTS { batch.push(r1.borrow()) }
+        let max_msg: [u8; 1] = ['M']
+        assert std.os.unix_send_with_fds(tx, max_msg, batch.view_of())? == 1u64
+        let into_max: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+        let fds_max: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer drain_fds(move fds_max)
+        assert std.os.unix_recv_with_fds(rx, mut into_max, mut fds_max, 8u64, std.os.UNIX_MAX_RIGHTS)? == 1u64
+        assert fds_max.len_linear() == std.os.UNIX_MAX_RIGHTS
+        for i in 0u64..std.os.UNIX_MAX_RIGHTS {
+            assert fd_is_cloexec(fds_max.view_linear()[i].borrow().raw_fd())?
+        }
+
+        // 6. Non-blocking socket pair + named unix_listen/connect/accept socket round-trips.
+        let (nb_tx, nb_rx): (std.os.Fd, std.os.Fd) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move nb_tx)
+        defer std.os.close_quiet(move nb_rx)
+        std.os.write_all(pa_w, std.bytes.of_str("nb").view_of())?
+        let nb_msg: [u8; 2] = ['n', 'b']
+        assert std.os.unix_send_with_fds(nb_tx, nb_msg, [pa_r.borrow()])? == 2u64
+        let into_nb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+        let fds_nb: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer drain_fds(move fds_nb)
+        assert std.os.unix_recv_with_fds(nb_rx, mut into_nb, mut fds_nb, 8u64, 2u64)? == 2u64
+        assert into_nb.to_str_range(0u64, 2u64)? == "nb" && fds_nb.len_linear() == 1u64
+        assert read_borrowed_exact(fds_nb.view_linear()[0].borrow(), 2u64)? == "nb"
+
+        let root: str = std.os.temp_dir("/tmp", "b2_unix_rights")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let sock_path: str = std.path.join(root, "s")
+        let listener: std.os.Fd = std.os.unix_listen(sock_path, 4)?
+        defer std.os.close_quiet(move listener)
+        let client: std.os.Fd = std.os.unix_connect(sock_path)?
+        defer std.os.close_quiet(move client)
+        let server: std.os.Fd = std.os.unix_accept(listener)?
+        defer std.os.close_quiet(move server)
+        std.os.write_all(pb_w, std.bytes.of_str("named").view_of())?
+        let nm: Vec<u8> = std.bytes.of_str("hi")
+        assert std.os.unix_send_with_fds(client, nm.view_of(), [pb_r.borrow()])? == 2u64
+        let into_nm: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+        let fds_nm: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer drain_fds(move fds_nm)
+        assert std.os.unix_recv_with_fds(server, mut into_nm, mut fds_nm, 8u64, 4u64)? == 2u64
+        assert into_nm.to_str_range(0u64, 2u64)? == "hi" && fds_nm.len_linear() == 1u64
+        assert read_borrowed_exact(fds_nm.view_linear()[0].borrow(), 5u64)? == "named"
+    }
+}
+
+test "D-Bus Vec<Fd> linearity ergonomics: accumulate, repeatedly borrow same index, pread/fstat, and drain" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc } {
+        let root: str = std.os.temp_dir("/tmp", "b2_unix_dbus")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let f0_path: str = std.path.join(root, "f0")
+        let f1_path: str = std.path.join(root, "f1")
+        std.os.save_atomic(f0_path, std.bytes.of_str("hello dbus").view_of())?
+        std.os.save_atomic(f1_path, std.bytes.of_str("portal fd").view_of())?
+        let f0: std.os.Fd = std.os.open(f0_path, std.os.O_RDONLY, 0u32)?
+        defer std.os.close_quiet(move f0)
+        let f1: std.os.Fd = std.os.open(f1_path, std.os.O_RDONLY, 0u32)?
+        defer std.os.close_quiet(move f1)
+
+        let (tx, rx): (std.os.Fd, std.os.Fd) = std.os.unix_pair()?
+        defer std.os.close_quiet(move tx)
+        defer std.os.close_quiet(move rx)
+
+        // Two separate frames accumulating into one `into` and one `Vec<std.os.Fd>`.
+        let hdr0: Vec<u8> = std.bytes.of_str("MSG0")
+        let hdr1: Vec<u8> = std.bytes.of_str("MSG1")
+        assert std.os.unix_send_with_fds(tx, hdr0.view_of(), [f0.borrow()])? == 4u64
+        assert std.os.unix_send_with_fds(tx, hdr1.view_of(), [f1.borrow()])? == 4u64
+
+        let into: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+        let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        errdefer drain_fds(move fds)
+        assert std.os.unix_recv_with_fds(rx, mut into, mut fds, 4u64, 16u64)? == 4u64
+        assert std.os.unix_recv_with_fds(rx, mut into, mut fds, 4u64, 16u64)? == 4u64
+        assert into.to_str_range(0u64, into.len())? == "MSG0MSG1"
+        assert fds.len_linear() == 2u64
+
+        // Repeatedly borrow the same received FD index via `fds.view_linear()[i].borrow()` (D-Bus `h`).
+        let b0_a: std.os.BorrowedFd = fds.view_linear()[0].borrow()
+        let b0_b: std.os.BorrowedFd = fds.view_linear()[0].borrow()
+        let b0_c: std.os.BorrowedFd = fds.view_linear()[0].borrow()
+        let pbuf: [u8; 5] = [0u8; 5]
+        assert b0_a.pread(mut pbuf, 0u64)? == 5u64
+        assert std.text.from_utf8_slice(pbuf)? == "hello"
+        assert b0_b.pread(mut pbuf, 6u64)? == 4u64
+        assert std.text.from_utf8_slice(pbuf[0u64..4u64])? == "dbus"
+        assert std.sys.stat_size(b0_c.fstat()?) == 10i64
+
+        let b1_a: std.os.BorrowedFd = fds.view_linear()[1].borrow()
+        let b1_b: std.os.BorrowedFd = fds.view_linear()[1].borrow()
+        let qbuf: [u8; 9] = [0u8; 9]
+        assert b1_a.pread(mut qbuf, 0u64)? == 9u64
+        assert std.text.from_utf8_slice(qbuf)? == "portal fd"
+        assert std.sys.stat_size(b1_b.fstat()?) == 9i64
+
+        // Explicit linear drain and close.
+        let closed: u64 = 0u64
+        Vec.drain_with(move fds) { move fd =>
+            std.os.close_quiet(move fd)
+            closed += 1u64
+        }
+        assert closed == 2u64
+    }
+}
+
+test "unix_send_with_fds and unix_recv_with_fds validate inputs, error codes, and extreme budgets" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc, std.sys.ProcSys } {
+        let (tx, rx): (std.os.Fd, std.os.Fd) = std.os.unix_pair()?
+        defer std.os.close_quiet(move tx)
+        defer std.os.close_quiet(move rx)
+        let (pr, pw): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+        defer std.os.close_quiet(move pr)
+        defer std.os.close_quiet(move pw)
+
+        let empty_b: [u8; 0] = []
+        let empty_f: [std.os.BorrowedFd; 0] = []
+        let one_b: [u8; 1] = ['a']
+
+        // Empty bytes + non-empty fds -> EINVAL.
+        assert send_with_fds_err(tx, empty_b, [pr.borrow()]) == .Some(std.os.EINVAL)
+        // Empty bytes + empty fds -> returns 0 cleanly.
+        assert std.os.unix_send_with_fds(tx, empty_b, empty_f)? == 0u64
+
+        // fds.len() > UNIX_MAX_RIGHTS (254) -> EINVAL.
+        let too_many: Vec<std.os.BorrowedFd> = Vec.with_capacity<std.os.BorrowedFd>(std.os.UNIX_MAX_RIGHTS + 1u64)
+        for _ in 0u64..(std.os.UNIX_MAX_RIGHTS + 1u64) { too_many.push(pr.borrow()) }
+        assert send_with_fds_err(tx, one_b, too_many.view_of()) == .Some(std.os.EINVAL)
+
+        // Negative socket FD -> EBADF on send (even with empty bytes) and recv (even with max_bytes = u64.MAX).
+        let neg_sock: std.os.Fd = std.os.from_raw(-1i32)
+        assert send_with_fds_err(neg_sock, empty_b, empty_f) == .Some(std.os.EBADF)
+        assert send_with_fds_err(neg_sock, one_b, [pr.borrow()]) == .Some(std.os.EBADF)
+        let into_neg: std.bytes.Bytes = std.bytes.Bytes.new()
+        let fds_neg: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer drain_fds(move fds_neg)
+        assert recv_with_fds_err(neg_sock, mut into_neg, mut fds_neg, std.u64.MAX, 4u64) == .Some(std.os.EBADF)
+        let _ = std.os.into_raw(move neg_sock)
+
+        // Negative outgoing BorrowedFd -> EBADF.
+        let neg_out: std.os.Fd = std.os.from_raw(-5i32)
+        assert send_with_fds_err(tx, one_b, [pr.borrow(), neg_out.borrow()]) == .Some(std.os.EBADF)
+        let _ = std.os.into_raw(move neg_out)
+
+        // Closed outgoing non-negative FD -> EBADF from kernel.
+        let (cr, cw): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+        defer std.os.close_quiet(move cw)
+        let dead_raw: i32 = cr.borrow().raw_fd()
+        std.os.close_quiet(move cr)
+        let dead_fd: std.os.Fd = std.os.from_raw(dead_raw)
+        assert send_with_fds_err(tx, one_b, [dead_fd.borrow()]) == .Some(std.os.EBADF)
+        let _ = std.os.into_raw(move dead_fd)
+
+        // max_bytes == 0 -> EINVAL without disturbing prior into/fds.
+        let into_z: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        into_z.push_str("pre")
+        let fds_z: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer drain_fds(move fds_z)
+        let (kr, kw): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+        defer std.os.close_quiet(move kw)
+        fds_z.push_linear(move kr)
+        assert recv_with_fds_err(rx, mut into_z, mut fds_z, 0u64, 4u64) == .Some(std.os.EINVAL)
+        assert into_z.to_str_range(0u64, into_z.len())? == "pre" && fds_z.len_linear() == 1u64
+
+        // Extreme max_bytes clamps via io_end to IO_MAX; extreme max_fds clamps control buffer to UNIX_MAX_RIGHTS.
+        assert std.os.io_end(0u64, std.u64.MAX) == std.os.IO_MAX
+        assert std.os.unix_send_with_fds(tx, one_b, [pr.borrow()])? == 1u64
+        let into_hi: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+        let fds_hi: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer drain_fds(move fds_hi)
+        assert std.os.unix_recv_with_fds(rx, mut into_hi, mut fds_hi, 8u64, std.u64.MAX)? == 1u64
+        assert into_hi.to_str_range(0u64, 1u64)? == "a" && fds_hi.len_linear() == 1u64
+
+        // Non-socket FD (pipe) fails ENOTSOCK on both send and recv without mutating into/fds.
+        assert send_with_fds_err(pw, one_b, [pr.borrow()]) == .Some(std.os.ENOTSOCK)
+        assert recv_with_fds_err(pr, mut into_z, mut fds_z, 8u64, 2u64) == .Some(std.os.ENOTSOCK)
+        assert into_z.to_str_range(0u64, into_z.len())? == "pre" && fds_z.len_linear() == 1u64
+
+        // Passing a connected Unix socket FD over another Unix socket (nested socket handoff).
+        let (inner_tx, inner_rx): (std.os.Fd, std.os.Fd) = std.os.unix_pair()?
+        defer std.os.close_quiet(move inner_tx)
+        defer std.os.close_quiet(move inner_rx)
+        assert std.os.unix_send_with_fds(tx, std.bytes.of_str("sock").view_of(), [inner_rx.borrow()])? == 4u64
+        let into_sk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        let fds_sk: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer drain_fds(move fds_sk)
+        assert std.os.unix_recv_with_fds(rx, mut into_sk, mut fds_sk, 16u64, 2u64)? == 4u64
+        assert into_sk.to_str_range(0u64, 4u64)? == "sock" && fds_sk.len_linear() == 1u64
+        let handed_rx: std.os.Fd = fds_sk.pop_linear()?
+        defer std.os.close_quiet(move handed_rx)
+        assert fd_is_cloexec(handed_rx.borrow().raw_fd())?
+        std.os.write_all(pw, std.bytes.of_str("deep").view_of())?
+        assert std.os.unix_send_with_fds(inner_tx, std.bytes.of_str("nest").view_of(), [pr.borrow()])? == 4u64
+        let into_deep: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        let fds_deep: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer drain_fds(move fds_deep)
+        assert std.os.unix_recv_with_fds(handed_rx, mut into_deep, mut fds_deep, 16u64, 2u64)? == 4u64
+        assert into_deep.to_str_range(0u64, 4u64)? == "nest" && fds_deep.len_linear() == 1u64
+        assert read_borrowed_exact(fds_deep.view_linear()[0].borrow(), 4u64)? == "deep"
+    }
+}
+
+test "unix_send_with_fds forced short write transfers rights once and tail send delivers remaining bytes" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc, std.sys.ProcSys } {
+        let (tx, rx): (std.os.Fd, std.os.Fd) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move tx)
+        defer std.os.close_quiet(move rx)
+
+        // Shrink send buffer so filling it and forcing a partial write is fast and deterministic.
+        let _ = (try std.os.set_option(tx, std.os.SOL_SOCKET, std.os.SO_SNDBUF, 4096i32)).ok()
+        let fill_chunk: Vec<u8> = Vec.filled<u8>(4096u64, 0x55u8)
+        let prefill_total: u64 = 0u64
+        loop {
+            let n: Option<u64> = try {
+                .Some(std.os.send(tx, fill_chunk.view_of())?)
+            } catch {
+                std.os.Errno { code } => if code == std.os.EAGAIN { .None } else { fail std.os.Errno { code } },
+            }
+            if n is .Some(v) {
+                if v == 0u64 { break }
+                prefill_total += v
+            } else {
+                break
+            }
+        }
+        assert prefill_total > 0u64
+
+        // Drain a small slice from rx so tx has partial room (< payload.len()).
+        let drain_buf: [u8; 512] = [0u8; 512]
+        let drained_init: u64 = std.os.recv(rx, mut drain_buf)?
+        assert drained_init > 0u64
+
+        let (p1_r, p1_w): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+        defer std.os.close_quiet(move p1_r)
+        defer std.os.close_quiet(move p1_w)
+        let (p2_r, p2_w): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+        defer std.os.close_quiet(move p2_r)
+        defer std.os.close_quiet(move p2_w)
+        std.os.write_all(p1_w, std.bytes.of_str("short1").view_of())?
+        std.os.write_all(p2_w, std.bytes.of_str("short2").view_of())?
+
+        let pay_len: u64 = 131_072u64
+        let payload: Vec<u8> = Vec.with_capacity<u8>(pay_len)
+        for i in 0u64..pay_len { payload.push(((i * 31u64 + 7u64) & 0xffu64).to_u8()) }
+
+        // Retry draining small chunks if Linux requires slightly more room for skb + scm overhead.
+        let first_sent: u64 = loop {
+            let res: Result<u64, std.os.Errno> = try std.os.unix_send_with_fds(tx, payload.view_of(), [p1_r.borrow(), p2_r.borrow()])
+            match res {
+                .Ok(n) => break n,
+                .Err(e) => if e.code == std.os.EAGAIN {
+                    let more: u64 = std.os.recv(rx, mut drain_buf)?
+                    assert more > 0u64
+                    drained_init += more
+                    continue
+                } else {
+                    fail e
+                },
+            }
+        }
+        // Must be a genuine short write carrying the rights batch once.
+        assert first_sent > 0u64 && first_sent < pay_len
+
+        // Send remaining tail with EMPTY fds while draining rx concurrently on the same thread.
+        let empty_f: [std.os.BorrowedFd; 0] = []
+        let sent: u64 = first_sent
+        let expected_rx: u64 = (prefill_total - drained_init) + pay_len
+        let got: std.bytes.Bytes = std.bytes.Bytes.with_capacity(expected_rx)
+        let rx_fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer drain_fds(move rx_fds)
+        let guard: u64 = 0u64
+        while sent < pay_len || got.len() < expected_rx {
+            guard += 1u64
+            assert guard < 100_000u64
+            if sent < pay_len {
+                let s_res: Result<u64, std.os.Errno> = try std.os.unix_send_with_fds(tx, payload.view_of()[sent..pay_len], empty_f)
+                match s_res {
+                    .Ok(n) => { sent += n },
+                    .Err(e) => if e.code != std.os.EAGAIN { fail e },
+                }
+            }
+            if got.len() < expected_rx {
+                let r_res: Result<u64, std.os.Errno> = try std.os.unix_recv_with_fds(rx, mut got, mut rx_fds, 4096u64, 8u64)
+                match r_res {
+                    .Ok(n) => { assert n > 0u64 },
+                    .Err(e) => if e.code != std.os.EAGAIN { fail e },
+                }
+            }
+        }
+
+        // Verify all payload bytes match and the 2 rights arrived EXACTLY ONCE in FIFO order.
+        assert got.len() == expected_rx
+        let pre_rem: u64 = prefill_total - drained_init
+        let got_v: [u8] = got.view_of()
+        for i in 0u64..pre_rem { assert got_v[i] == 0x55u8 }
+        for i in 0u64..pay_len { assert got_v[pre_rem + i] == payload[i] }
+        assert rx_fds.len_linear() == 2u64
+        assert fd_is_cloexec(rx_fds.view_linear()[0].borrow().raw_fd())?
+        assert fd_is_cloexec(rx_fds.view_linear()[1].borrow().raw_fd())?
+        assert read_borrowed_exact(rx_fds.view_linear()[0].borrow(), 6u64)? == "short1"
+        assert read_borrowed_exact(rx_fds.view_linear()[1].borrow(), 6u64)? == "short2"
+    }
+}
+
+test "unix_send_with_fds and unix_recv_with_fds WouldBlock transfers nothing and preserves prior buffers" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc, std.sys.ProcSys } {
+        let (tx, rx): (std.os.Fd, std.os.Fd) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move tx)
+        defer std.os.close_quiet(move rx)
+        let _ = (try std.os.set_option(tx, std.os.SOL_SOCKET, std.os.SO_SNDBUF, 4096i32)).ok()
+
+        let (pr, pw): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+        defer std.os.close_quiet(move pr)
+        defer std.os.close_quiet(move pw)
+        std.os.write_all(pw, std.bytes.of_str("retry_ok").view_of())?
+
+        // Fill send buffer completely until EAGAIN.
+        let fill: Vec<u8> = Vec.filled<u8>(4096u64, 0x33u8)
+        let filled: u64 = 0u64
+        loop {
+            let r: Result<u64, std.os.Errno> = try std.os.send(tx, fill.view_of())
+            match r {
+                .Ok(n) => {
+                    if n == 0u64 { break }
+                    filled += n
+                },
+                .Err(e) => if e.code == std.os.EAGAIN { break } else { fail e },
+            }
+        }
+        assert filled > 0u64
+
+        // Send with rights on full socket -> EAGAIN, transfers 0 bytes & 0 rights.
+        let msg: Vec<u8> = std.bytes.of_str("xyz")
+        assert send_with_fds_err(tx, msg.view_of(), [pr.borrow()]) == .Some(std.os.EAGAIN)
+
+        // Drain all prefill bytes via unix_recv_with_fds -> zero rights must have leaked across!
+        let drained: std.bytes.Bytes = std.bytes.Bytes.with_capacity(filled + 64u64)
+        let no_fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer drain_fds(move no_fds)
+        while drained.len() < filled {
+            let n: u64 = std.os.unix_recv_with_fds(rx, mut drained, mut no_fds, 4096u64, 4u64)?
+            assert n > 0u64
+        }
+        assert drained.len() == filled && no_fds.len_linear() == 0u64
+
+        // Empty non-blocking recv -> EAGAIN, preserving prior into & fds intact.
+        let into: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+        into.push_str("keep")
+        let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer drain_fds(move fds)
+        let (kr, kw): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+        defer std.os.close_quiet(move kw)
+        fds.push_linear(move kr)
+        assert recv_with_fds_err(rx, mut into, mut fds, 32u64, 4u64) == .Some(std.os.EAGAIN)
+        assert into.to_str_range(0u64, into.len())? == "keep" && fds.len_linear() == 1u64
+
+        // Retrying the send now succeeds and delivers rights exactly once.
+        assert std.os.unix_send_with_fds(tx, msg.view_of(), [pr.borrow()])? == 3u64
+        assert std.os.unix_recv_with_fds(rx, mut into, mut fds, 32u64, 4u64)? == 3u64
+        assert into.to_str_range(0u64, into.len())? == "keepxyz" && fds.len_linear() == 2u64
+        assert read_borrowed_exact(fds.view_linear()[1].borrow(), 8u64)? == "retry_ok"
+    }
+}
+
+test "fragmented frame-bounded reads and adjacent frames with distinct FD sets preserve order and prefixes" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc, std.sys.ProcSys } {
+        let (tx, rx): (std.os.Fd, std.os.Fd) = std.os.unix_pair()?
+        defer std.os.close_quiet(move tx)
+        defer std.os.close_quiet(move rx)
+
+        let (p1_r, p1_w): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+        defer std.os.close_quiet(move p1_r)
+        defer std.os.close_quiet(move p1_w)
+        let (p2_r, p2_w): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+        defer std.os.close_quiet(move p2_r)
+        defer std.os.close_quiet(move p2_w)
+        let (p3_r, p3_w): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+        defer std.os.close_quiet(move p3_r)
+        defer std.os.close_quiet(move p3_w)
+        std.os.write_all(p1_w, std.bytes.of_str("f1a").view_of())?
+        std.os.write_all(p2_w, std.bytes.of_str("f1b").view_of())?
+        std.os.write_all(p3_w, std.bytes.of_str("f2a").view_of())?
+
+        // Queue two adjacent frames with distinct FD sets before reading anything.
+        assert std.os.unix_send_with_fds(tx, std.bytes.of_str("ABCD").view_of(), [p1_r.borrow(), p2_r.borrow()])? == 4u64
+        assert std.os.unix_send_with_fds(tx, std.bytes.of_str("EFGH").view_of(), [p3_r.borrow()])? == 4u64
+
+        let into: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+        into.push_str("PRE:")
+        let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer drain_fds(move fds)
+        let (kr, kw): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+        defer std.os.close_quiet(move kw)
+        let kept_raw: i32 = kr.borrow().raw_fd()
+        fds.push_linear(move kr)
+
+        // Frame-bounded 2-byte read of frame 1 gets "AB" + [p1, p2].
+        assert std.os.unix_recv_with_fds(rx, mut into, mut fds, 2u64, 4u64)? == 2u64
+        assert into.to_str_range(0u64, into.len())? == "PRE:AB"
+        assert fds.len_linear() == 3u64
+        // Bounded read of the remaining 2 bytes of frame 1 gets "CD" + 0 FDs without pulling frame 2.
+        assert std.os.unix_recv_with_fds(rx, mut into, mut fds, 2u64, 4u64)? == 2u64
+        assert into.to_str_range(0u64, into.len())? == "PRE:ABCD"
+        assert fds.len_linear() == 3u64
+        // Next read receives frame 2 ("EFGH") + [p3] cleanly.
+        assert std.os.unix_recv_with_fds(rx, mut into, mut fds, 4u64, 4u64)? == 4u64
+        assert into.to_str_range(0u64, into.len())? == "PRE:ABCDEFGH"
+        assert fds.len_linear() == 4u64
+        assert fds.view_linear()[0].borrow().raw_fd() == kept_raw
+        assert read_borrowed_exact(fds.view_linear()[1].borrow(), 3u64)? == "f1a"
+        assert read_borrowed_exact(fds.view_linear()[2].borrow(), 3u64)? == "f1b"
+        assert read_borrowed_exact(fds.view_linear()[3].borrow(), 3u64)? == "f2a"
+
+        // Second pair: adjacent queued frames with distinct FD sets under large max_bytes (16).
+        // Kernel ancillary barrier stops at frame B's rights boundary instead of merging FD sets.
+        let (tx2, rx2): (std.os.Fd, std.os.Fd) = std.os.unix_pair()?
+        defer std.os.close_quiet(move tx2)
+        defer std.os.close_quiet(move rx2)
+        std.os.write_all(p1_w, std.bytes.of_str("barA").view_of())?
+        std.os.write_all(p3_w, std.bytes.of_str("barB").view_of())?
+        assert std.os.unix_send_with_fds(tx2, std.bytes.of_str("1111").view_of(), [p1_r.borrow()])? == 4u64
+        assert std.os.unix_send_with_fds(tx2, std.bytes.of_str("2222").view_of(), [p3_r.borrow()])? == 4u64
+        let into2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+        let fds2: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer drain_fds(move fds2)
+        assert std.os.unix_recv_with_fds(rx2, mut into2, mut fds2, 16u64, 4u64)? == 4u64
+        assert into2.to_str_range(0u64, into2.len())? == "1111" && fds2.len_linear() == 1u64
+        assert std.os.unix_recv_with_fds(rx2, mut into2, mut fds2, 16u64, 4u64)? == 4u64
+        assert into2.to_str_range(0u64, into2.len())? == "11112222" && fds2.len_linear() == 2u64
+        assert read_borrowed_exact(fds2.view_linear()[0].borrow(), 4u64)? == "barA"
+        assert read_borrowed_exact(fds2.view_linear()[1].borrow(), 4u64)? == "barB"
+    }
+}
+
+test "max_fds == 0 accepts byte-only reads, rejects incoming rights with EMSGSIZE, and closes delivered FDs" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc, std.sys.ProcSys } {
+        let (tx, rx): (std.os.Fd, std.os.Fd) = std.os.unix_pair()?
+        defer std.os.close_quiet(move tx)
+        defer std.os.close_quiet(move rx)
+
+        let into: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+        into.push_str("stay")
+        let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer drain_fds(move fds)
+        let (kr, kw): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+        defer std.os.close_quiet(move kw)
+        fds.push_linear(move kr)
+
+        // Byte-only message succeeds with max_fds == 0.
+        let empty_f: [std.os.BorrowedFd; 0] = []
+        assert std.os.unix_send_with_fds(tx, std.bytes.of_str("ok").view_of(), empty_f)? == 2u64
+        assert std.os.unix_recv_with_fds(rx, mut into, mut fds, 16u64, 0u64)? == 2u64
+        assert into.to_str_range(0u64, into.len())? == "stayok" && fds.len_linear() == 1u64
+
+        // Incoming message with 1 FD MUST fail EMSGSIZE (never silently discard) and close delivered FD.
+        let (pr, pw): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+        defer std.os.close_quiet(move pw)
+        {
+            defer std.os.close_quiet(move pr)
+            assert !pipe_write_is_broken(pw.borrow())?
+            assert std.os.unix_send_with_fds(tx, std.bytes.of_str("nope").view_of(), [pr.borrow()])? == 4u64
+        }
+        // Still alive while held in kernel socket queue.
+        assert !pipe_write_is_broken(pw.borrow())?
+        assert recv_with_fds_err(rx, mut into, mut fds, 16u64, 0u64) == .Some(std.os.EMSGSIZE)
+        assert into.to_str_range(0u64, into.len())? == "stayok" && fds.len_linear() == 1u64
+        // Receiver closed its delivered duplicate -> pipe now has zero open read ends.
+        assert pipe_write_is_broken(pw.borrow())?
+    }
+}
+
+test "alignment-padding excess FD trap (max_fds == 1 with 2 FDs) fails EMSGSIZE, closes both FDs, and preserves into/fds" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc, std.sys.ProcSys } {
+        let (tx, rx): (std.os.Fd, std.os.Fd) = std.os.unix_pair()?
+        defer std.os.close_quiet(move tx)
+        defer std.os.close_quiet(move rx)
+
+        let into: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+        into.push_str("keep")
+        let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer drain_fds(move fds)
+        let (kr, kw): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+        defer std.os.close_quiet(move kw)
+        fds.push_linear(move kr)
+
+        let (p1_r, p1_w): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+        defer std.os.close_quiet(move p1_w)
+        let (p2_r, p2_w): (std.os.Fd, std.os.Fd) = try { make_cloexec_pipe()? } catch {
+            std.os.Errno { code } => {
+                std.os.close_quiet(move p1_r)
+                fail std.os.Errno { code }
+            },
+        }
+        defer std.os.close_quiet(move p2_w)
+        {
+            defer std.os.close_quiet(move p1_r)
+            defer std.os.close_quiet(move p2_r)
+            assert std.os.unix_send_with_fds(tx, std.bytes.of_str("xy").view_of(), [p1_r.borrow(), p2_r.borrow()])? == 2u64
+        }
+        assert !pipe_write_is_broken(p1_w.borrow())? && !pipe_write_is_broken(p2_w.borrow())?
+
+        // On Linux 64-bit, CMSG_SPACE(4) == 24 fits 2 ints WITHOUT MSG_CTRUNC; must still fail EMSGSIZE.
+        assert recv_with_fds_err(rx, mut into, mut fds, 16u64, 1u64) == .Some(std.os.EMSGSIZE)
+        assert into.to_str_range(0u64, into.len())? == "keep" && fds.len_linear() == 1u64
+        assert pipe_write_is_broken(p1_w.borrow())? && pipe_write_is_broken(p2_w.borrow())?
+    }
+}
+
+test "MSG_CTRUNC with 6 FDs under max_fds == 1 and max_fds == 0 fails EMSGSIZE, closes all FDs, and preserves into/fds" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc, std.sys.ProcSys } {
+        for budget in [1u64, 0u64] {
+            let (tx, rx): (std.os.Fd, std.os.Fd) = std.os.unix_pair()?
+            defer std.os.close_quiet(move tx)
+            defer std.os.close_quiet(move rx)
+
+            let into: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+            into.push_str("orig")
+            let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+            defer drain_fds(move fds)
+            let (kr, kw): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+            defer std.os.close_quiet(move kw)
+            fds.push_linear(move kr)
+
+            let w_ends: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+            defer drain_fds(move w_ends)
+            {
+                let r_ends: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+                defer drain_fds(move r_ends)
+                for _ in 0u64..6u64 {
+                    let (pr, pw): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+                    r_ends.push_linear(move pr)
+                    w_ends.push_linear(move pw)
+                }
+                let rv: [std.os.Fd] = r_ends.view_linear()
+                assert std.os.unix_send_with_fds(
+                    tx,
+                    std.bytes.of_str("trunc!").view_of(),
+                    [rv[0].borrow(), rv[1].borrow(), rv[2].borrow(), rv[3].borrow(), rv[4].borrow(), rv[5].borrow()],
+                )? == 6u64
+            }
+            for i in 0u64..6u64 { assert !pipe_write_is_broken(w_ends.view_linear()[i].borrow())? }
+
+            // Strictly EMSGSIZE (neither 0/EOF nor EAGAIN), preserving prior into & fds.
+            assert recv_with_fds_err(rx, mut into, mut fds, 16u64, budget) == .Some(std.os.EMSGSIZE)
+            assert into.to_str_range(0u64, into.len())? == "orig" && fds.len_linear() == 1u64
+            for i in 0u64..6u64 { assert pipe_write_is_broken(w_ends.view_linear()[i].borrow())? }
+        }
+    }
+}
+
+test "clean EOF returns 0 without modifying into or fds" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc, std.sys.ProcSys } {
+        let (tx, rx): (std.os.Fd, std.os.Fd) = std.os.unix_pair()?
+        defer std.os.close_quiet(move rx)
+        std.os.close_quiet(move tx)
+        let into: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        into.push_str("done")
+        let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer drain_fds(move fds)
+        let (kr, kw): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+        defer std.os.close_quiet(move kw)
+        fds.push_linear(move kr)
+
+        assert std.os.unix_recv_with_fds(rx, mut into, mut fds, 16u64, 4u64)? == 0u64
+        assert into.to_str_range(0u64, into.len())? == "done" && fds.len_linear() == 1u64
+    }
+}
+
+/// Child-process body exercising 64 iterations of every failure path (zero budget, alignment-pad
+/// extra FD, MSG_CTRUNC at budget 1 and budget 0) with zero sibling-thread interference, verifying
+/// exact open FD count and lowest-free FD return strictly to baseline.
+priv fn child_check_no_fd_leak() -> i32 needs { std.os.Libc, std.sys.Fs, std.sys.ProcSys } {
+    try {
+        let base_low: i32 = probe_lowest_free_fd()?
+        let base_cnt: u64 = if std.os.linux() { count_proc_self_fds()? } else { 0u64 }
+        let payload: [u8; 2] = ['f', 'd']
+        let into: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer drain_fds(move fds)
+        {
+            let (p_r, p_w): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+            defer std.os.close_quiet(move p_r)
+            defer std.os.close_quiet(move p_w)
+
+            for _ in 0u64..64u64 {
+                let b: std.os.BorrowedFd = p_r.borrow()
+
+                // Case 1: max_fds == 0 receiving 1 FD.
+                let e0: Option<i32> = {
+                    let (t0, r0): (std.os.Fd, std.os.Fd) = std.os.unix_pair()?
+                    defer std.os.close_quiet(move t0)
+                    defer std.os.close_quiet(move r0)
+                    let _ = std.os.unix_send_with_fds(t0, payload, [b])?
+                    recv_with_fds_err(r0, mut into, mut fds, 16u64, 0u64)
+                }
+                if e0 != .Some(std.os.EMSGSIZE) { return 11i32 }
+
+                // Case 2: max_fds == 1 receiving 2 FDs (Linux alignment-padding trap).
+                let e1: Option<i32> = {
+                    let (t1, r1): (std.os.Fd, std.os.Fd) = std.os.unix_pair()?
+                    defer std.os.close_quiet(move t1)
+                    defer std.os.close_quiet(move r1)
+                    let _ = std.os.unix_send_with_fds(t1, payload, [b, b])?
+                    recv_with_fds_err(r1, mut into, mut fds, 16u64, 1u64)
+                }
+                if e1 != .Some(std.os.EMSGSIZE) { return 12i32 }
+
+                // Case 3: max_fds == 1 receiving 6 FDs (MSG_CTRUNC).
+                let e2: Option<i32> = {
+                    let (t2, r2): (std.os.Fd, std.os.Fd) = std.os.unix_pair()?
+                    defer std.os.close_quiet(move t2)
+                    defer std.os.close_quiet(move r2)
+                    let _ = std.os.unix_send_with_fds(t2, payload, [b, b, b, b, b, b])?
+                    recv_with_fds_err(r2, mut into, mut fds, 16u64, 1u64)
+                }
+                if e2 != .Some(std.os.EMSGSIZE) { return 13i32 }
+
+                // Case 4: max_fds == 0 receiving 6 FDs (MSG_CTRUNC).
+                let e3: Option<i32> = {
+                    let (t3, r3): (std.os.Fd, std.os.Fd) = std.os.unix_pair()?
+                    defer std.os.close_quiet(move t3)
+                    defer std.os.close_quiet(move r3)
+                    let _ = std.os.unix_send_with_fds(t3, payload, [b, b, b, b, b, b])?
+                    recv_with_fds_err(r3, mut into, mut fds, 16u64, 0u64)
+                }
+                if e3 != .Some(std.os.EMSGSIZE) { return 14i32 }
+            }
+        }
+        if into.len() != 0u64 || fds.len_linear() != 0u64 { return 15i32 }
+        if std.os.linux() {
+            let after_cnt: u64 = count_proc_self_fds()?
+            if after_cnt != base_cnt { return 16i32 }
+        }
+        let after_low: i32 = probe_lowest_free_fd()?
+        if after_low != base_low { return 17i32 }
+        0i32
+    } catch {
+        std.os.Errno { code } => if code > 0 && code < 126 { code } else { 99i32 },
+        std.sys.IoError { .. } => 98i32,
+    }
+}
+
+test "repeated truncation, excess-FD, and zero-budget failures leak zero FDs" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.ProcSys, UnixTestUmaskSys } {
+        let pid: i32 = UnixTestUmaskSys.fork_child()?
+        if pid == 0i32 {
+            let code: i32 = child_check_no_fd_leak()
+            std.sys.ProcSys._exit(code)
+        }
+        let st: std.sys.SpawnStatus = wait_child_status(pid)?
+        assert std.sys.wait_exit(st.value) == std.sys.Exit.Code { code: 0u8 }
+    }
+}
+
+test "received FDs carry FD_CLOEXEC and are closed across real exec child process" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemProcess } {
+        let (tx, rx): (std.os.Fd, std.os.Fd) = std.os.unix_pair()?
+        defer std.os.close_quiet(move tx)
+        defer std.os.close_quiet(move rx)
+
+        let (p1_r, p1_w): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+        defer std.os.close_quiet(move p1_r)
+        defer std.os.close_quiet(move p1_w)
+        let (p2_r, p2_w): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+        defer std.os.close_quiet(move p2_r)
+        defer std.os.close_quiet(move p2_w)
+
+        let msg: [u8; 2] = ['c', 'e']
+        assert std.os.unix_send_with_fds(tx, msg, [p1_r.borrow(), p2_r.borrow()])? == 2u64
+        let into: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+        let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer drain_fds(move fds)
+        assert std.os.unix_recv_with_fds(rx, mut into, mut fds, 8u64, 4u64)? == 2u64
+        assert fds.len_linear() == 2u64
+
+        let raw0: i32 = fds.view_linear()[0].borrow().raw_fd()
+        let raw1: i32 = fds.view_linear()[1].borrow().raw_fd()
+        assert fd_is_cloexec(raw0)? && fd_is_cloexec(raw1)?
+
+        // Spawn a real exec'd child via /bin/sh confirming BOTH received FD numbers are closed (EBADF
+        // and absent from /proc/self/fd on Linux), while fd 0 is open (positive control).
+        let script: str = if std.os.linux() {
+            "test -e /proc/self/fd/0 && test ! -e /proc/self/fd/${raw0} && test ! -e /proc/self/fd/${raw1} && ! (exec <&${raw0}) 2>/dev/null && ! (exec <&${raw1}) 2>/dev/null"
+        } else {
+            "! (exec <&${raw0}) 2>/dev/null && ! (exec <&${raw1}) 2>/dev/null"
+        }
+        let cmd: std.sys.Command = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, script)
+        let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+        assert out.status == std.sys.Exit.Code { code: 0u8 }
+    }
+}
+
+priv fn child_check_sigpipe_suppressed() -> i32 needs { std.os.Libc, std.sys.ProcSys } {
+    try {
+        let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_DFL)
+        let (tx, rx): (std.os.Fd, std.os.Fd) = std.os.unix_pair()?
+        defer std.os.close_quiet(move tx)
+        std.os.close_quiet(move rx)
+
+        let (pr, pw): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+        defer std.os.close_quiet(move pr)
+        defer std.os.close_quiet(move pw)
+
+        let payload: [u8; 3] = ['b', 'y', 'e']
+        let empty_f: [std.os.BorrowedFd; 0] = []
+        if send_with_fds_err(tx, payload, [pr.borrow()]) != .Some(std.os.EPIPE) { return 11i32 }
+        if send_with_fds_err(tx, payload, empty_f) != .Some(std.os.EPIPE) { return 12i32 }
+        // Confirm sender's borrowed FD survived the EPIPE error cleanly.
+        std.os.write_all(pw, std.bytes.of_str("alive").view_of())?
+        let got: str = try { read_borrowed_exact(pr.borrow(), 5u64)? } catch {
+            std.os.Errno { code } => return code,
+            std.Malformed { .. } => return 13i32,
+        }
+        if got != "alive" { return 14i32 }
+        0i32
+    } catch {
+        std.os.Errno { code } => if code > 0 && code < 126 { code } else { 99i32 },
+    }
+}
+
+test "unix_send_with_fds suppresses SIGPIPE under SIG_DFL and fails EPIPE keeping borrowed FDs open" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc, std.sys.ProcSys, UnixTestUmaskSys } {
+        let pid: i32 = UnixTestUmaskSys.fork_child()?
+        if pid == 0i32 {
+            let code: i32 = child_check_sigpipe_suppressed()
+            std.sys.ProcSys._exit(code)
+        }
+        let st: std.sys.SpawnStatus = wait_child_status(pid)?
+        assert std.sys.wait_exit(st.value) == std.sys.Exit.Code { code: 0u8 }
+    }
+}
+
+test "unix_send_with_fds and unix_recv_with_fds perform zero heap allocations on pre-reserved buffers" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc, std.sys.ProcSys } {
+        let (tx, rx): (std.os.Fd, std.os.Fd) = std.os.unix_pair()?
+        defer std.os.close_quiet(move tx)
+        defer std.os.close_quiet(move rx)
+        let (p1_r, p1_w): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+        defer std.os.close_quiet(move p1_r)
+        defer std.os.close_quiet(move p1_w)
+        let (p2_r, p2_w): (std.os.Fd, std.os.Fd) = make_cloexec_pipe()?
+        defer std.os.close_quiet(move p2_r)
+        defer std.os.close_quiet(move p2_w)
+
+        let payload: [u8; 4] = ['f', 'a', 's', 't']
+        let into: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        let recv_fds: Vec<std.os.Fd> = Vec.with_capacity<std.os.Fd>(4u64)
+        defer drain_fds(move recv_fds)
+
+        let (sent, got): (u64, u64) = budget_send_recv_rights(
+            tx,
+            rx,
+            payload,
+            [p1_r.borrow(), p2_r.borrow()],
+            mut into,
+            mut recv_fds,
+        )?
+        assert sent == 4u64 && got == 4u64
+        assert into.to_str_range(0u64, 4u64)? == "fast"
+        assert recv_fds.len_linear() == 2u64
+        assert fd_is_cloexec(recv_fds.view_linear()[0].borrow().raw_fd())?
+        assert fd_is_cloexec(recv_fds.view_linear()[1].borrow().raw_fd())?
     }
 }
 
@@ -584,6 +1565,404 @@ test "UnixPeer accessors return each distinct field alongside field reads in std
     assert with_pid.gid() == 2002u32 && with_pid.gid() == with_pid.gid
     let no_pid: std.os.UnixPeer = std.os.UnixPeer { pid: .None, uid: 0u32, gid: 7u32 }
     assert no_pid.pid() is .None && no_pid.uid() == 0u32 && no_pid.gid() == 7u32
+}
+
+// ============================================================================
+// Pure internal wire-codec tests for `unix_encode_rights` & `unix_scan_rights`
+// (both Linux 8-byte and Darwin 4-byte layouts, deterministic + seeded fuzz)
+// ============================================================================
+
+priv fn cmsg_test_put_hdr(mut buf: [u8], off: u64, is_linux: bool, clen: u64, level: i32, ctype: i32) {
+    if is_linux {
+        std.bytes.store_u64_le_slice(mut buf, off, clen)
+        std.bytes.store_u32_le_slice(mut buf, off + 8u64, level.to_u32())
+        std.bytes.store_u32_le_slice(mut buf, off + 12u64, ctype.to_u32())
+    } else {
+        std.bytes.store_u32_le_slice(mut buf, off, clen.to_u32())
+        std.bytes.store_u32_le_slice(mut buf, off + 4u64, level.to_u32())
+        std.bytes.store_u32_le_slice(mut buf, off + 8u64, ctype.to_u32())
+    }
+}
+
+/// Independent reference scanner for differential comparison against `unix_scan_rights`.
+priv fn ref_scan_rights(
+    is_linux: bool,
+    sol_socket: i32,
+    buf: [u8],
+    controllen: u64,
+    cap: u64,
+) -> (Vec<i32>, bool, bool) {
+    let out: Vec<i32> = []
+    if controllen == 0u64 { return (out, false, false) }
+    let hdr_sz: u64 = if is_linux { 16u64 } else { 12u64 }
+    let align_sz: u64 = if is_linux { 8u64 } else { 4u64 }
+    let malformed: bool = controllen > buf.len()
+    let end: u64 = std.num.min<u64>(controllen, buf.len())
+    let overflowed: bool = false
+    let pos: u64 = 0u64
+    while pos < end {
+        let rem: u64 = end - pos
+        if rem < hdr_sz {
+            malformed = true
+            break
+        }
+        let clen: u64 = if is_linux {
+            std.bytes.load_u64_le(buf, pos)
+        } else {
+            std.bytes.load_u32_le(buf, pos).to_u64()
+        }
+        let level: i32 = if is_linux {
+            std.bytes.load_u32_le(buf, pos + 8u64).to_i32()
+        } else {
+            std.bytes.load_u32_le(buf, pos + 4u64).to_i32()
+        }
+        let ctype: i32 = if is_linux {
+            std.bytes.load_u32_le(buf, pos + 12u64).to_i32()
+        } else {
+            std.bytes.load_u32_le(buf, pos + 8u64).to_i32()
+        }
+        if clen < hdr_sz || clen > rem {
+            malformed = true
+            break
+        }
+        if level == sol_socket && ctype == UNIX_SCM_RIGHTS {
+            let pay: u64 = clen - hdr_sz
+            if (pay % 4u64) != 0u64 { malformed = true }
+            let n: u64 = pay / 4u64
+            for i in 0u64..n {
+                let raw: i32 = std.bytes.load_u32_le(buf, pos + hdr_sz + i * 4u64).to_i32()
+                if raw < 0i32 {
+                    malformed = true
+                } else if out.len() < cap {
+                    out.push(raw)
+                } else {
+                    overflowed = true
+                }
+            }
+        }
+        let rmod: u64 = clen % align_sz
+        let pad: u64 = if rmod == 0u64 { 0u64 } else { align_sz - rmod }
+        if std.u64.MAX - clen < pad {
+            malformed = true
+            break
+        }
+        let step: u64 = clen + pad
+        if step > rem {
+            if clen != rem { malformed = true }
+            break
+        }
+        pos += step
+    }
+    (out, overflowed, malformed)
+}
+
+test "unix_encode_rights and unix_scan_rights handle Linux and Darwin layouts, multi-cmsg, and malformed buffers" {
+    for is_linux in [true, false] {
+        let sol: i32 = if is_linux { 1i32 } else { 0xffffi32 }
+        let hdr: u64 = unix_cmsg_hdr_len(is_linux)
+
+        // 1. Round-trip 0, 1, 2, 3, and UNIX_MAX_RIGHTS (253) FDs (padded CMSG_SPACE and unpadded CMSG_LEN).
+        let counts: [u64; 5] = [0u64, 1u64, 2u64, 3u64, std.os.UNIX_MAX_RIGHTS]
+        let cmsg: UnixCmsgBuf = UnixCmsgBuf { bytes: [0u8; 1032] }
+        let raw_out: [i32; 256] = [-1i32; 256]
+        for ci in 0u64..counts.len() {
+            let n: u64 = counts[ci]
+            for j in 0u64..1032u64 { cmsg.bytes[j] = 0u8 }
+            let owners: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+            for j in 0u64..n { owners.push_linear(std.os.from_raw((j + 10u64).to_i32())) }
+            let borrowed: Vec<std.os.BorrowedFd> = Vec.with_capacity<std.os.BorrowedFd>(n)
+            for j in 0u64..n { borrowed.push(owners.view_linear()[j].borrow()) }
+            let space: u64 = unix_encode_rights(is_linux, sol, borrowed.view_of(), mut cmsg.bytes)
+            assert space == unix_cmsg_space(is_linux, n * 4u64) && space <= 1032u64
+            let clen: u64 = hdr + n * 4u64
+            // Trailing alignment padding bytes must remain zeroed.
+            for p in clen..space { assert cmsg.bytes[p] == 0u8 }
+            let scan_pad: UnixRightsScan = unix_scan_rights(is_linux, sol, cmsg.bytes[0u64..space], space, mut raw_out)
+            assert !scan_pad.malformed && !scan_pad.overflowed && scan_pad.count == n
+            for j in 0u64..n { assert raw_out[j] == (j + 10u64).to_i32() }
+            let scan_exact: UnixRightsScan = unix_scan_rights(is_linux, sol, cmsg.bytes[0u64..space], clen, mut raw_out)
+            assert !scan_exact.malformed && !scan_exact.overflowed && scan_exact.count == n
+            for j in 0u64..n { assert raw_out[j] == (j + 10u64).to_i32() }
+            Vec.drain_with(move owners) { move fd => let _ = std.os.into_raw(move fd) }
+        }
+
+        // 2. Malformed cmsg_len: 0, hdr - 1, clen > lim, and u64.MAX.
+        let bad_buf: [u8; 64] = [0u8; 64]
+        for bad_len in [0u64, hdr - 1u64, 65u64, std.u64.MAX] {
+            for j in 0u64..64u64 { bad_buf[j] = 0u8 }
+            cmsg_test_put_hdr(mut bad_buf, 0u64, is_linux, bad_len, sol, UNIX_SCM_RIGHTS)
+            let s: UnixRightsScan = unix_scan_rights(is_linux, sol, bad_buf, 64u64, mut raw_out)
+            assert s.malformed && s.count == 0u64
+        }
+
+        // 3. Non-multiple-of-4 SCM_RIGHTS payload: hdr + 6 still collects the 1 valid FD while flagging malformed.
+        for j in 0u64..64u64 { bad_buf[j] = 0u8 }
+        cmsg_test_put_hdr(mut bad_buf, 0u64, is_linux, hdr + 6u64, sol, UNIX_SCM_RIGHTS)
+        std.bytes.store_u32_le_slice(mut bad_buf, hdr, 77u32)
+        let s_odd: UnixRightsScan = unix_scan_rights(is_linux, sol, bad_buf, unix_cmsg_space(is_linux, 6u64), mut raw_out)
+        assert s_odd.malformed && s_odd.count == 1u64 && raw_out[0] == 77i32
+
+        // 4. Negative raw FDs (-1 and i32.MIN) alongside valid FD: collects valid FD for cleanup and flags malformed.
+        for j in 0u64..64u64 { bad_buf[j] = 0u8 }
+        cmsg_test_put_hdr(mut bad_buf, 0u64, is_linux, hdr + 12u64, sol, UNIX_SCM_RIGHTS)
+        std.bytes.store_u32_le_slice(mut bad_buf, hdr, 42u32)
+        std.bytes.store_u32_le_slice(mut bad_buf, hdr + 4u64, (-1i32).to_u32())
+        std.bytes.store_u32_le_slice(mut bad_buf, hdr + 8u64, std.i32.MIN.to_u32())
+        let s_neg: UnixRightsScan = unix_scan_rights(is_linux, sol, bad_buf, unix_cmsg_space(is_linux, 12u64), mut raw_out)
+        assert s_neg.malformed && s_neg.count == 1u64 && raw_out[0] == 42i32
+
+        // 5. Interleaved non-SCM_RIGHTS cmsgs + multiple SCM_RIGHTS cmsgs in one control buffer.
+        let multi: [u8; 128] = [0u8; 128]
+        let off: u64 = 0u64
+        // First: non-rights cmsg with 1-byte payload (different ctype).
+        cmsg_test_put_hdr(mut multi, off, is_linux, hdr + 1u64, sol, 99i32)
+        multi[off + hdr] = 0xABu8
+        off += unix_cmsg_space(is_linux, 1u64)
+        // Second: SCM_RIGHTS with [11, 22].
+        cmsg_test_put_hdr(mut multi, off, is_linux, hdr + 8u64, sol, UNIX_SCM_RIGHTS)
+        std.bytes.store_u32_le_slice(mut multi, off + hdr, 11u32)
+        std.bytes.store_u32_le_slice(mut multi, off + hdr + 4u64, 22u32)
+        off += unix_cmsg_space(is_linux, 8u64)
+        // Third: non-rights cmsg with different level (0) and 4-byte payload.
+        cmsg_test_put_hdr(mut multi, off, is_linux, hdr + 4u64, 0i32, UNIX_SCM_RIGHTS)
+        std.bytes.store_u32_le_slice(mut multi, off + hdr, 999u32)
+        off += unix_cmsg_space(is_linux, 4u64)
+        // Fourth: second SCM_RIGHTS with [33].
+        cmsg_test_put_hdr(mut multi, off, is_linux, hdr + 4u64, sol, UNIX_SCM_RIGHTS)
+        std.bytes.store_u32_le_slice(mut multi, off + hdr, 33u32)
+        let total_multi: u64 = off + unix_cmsg_space(is_linux, 4u64)
+        let s_mul: UnixRightsScan = unix_scan_rights(is_linux, sol, multi[0u64..total_multi], total_multi, mut raw_out)
+        assert !s_mul.malformed && !s_mul.overflowed && s_mul.count == 3u64
+        assert raw_out[0] == 11i32 && raw_out[1] == 22i32 && raw_out[2] == 33i32
+
+        // 6. Trailing unaligned bytes -> malformed; controllen > buf.len() -> malformed yet still collects valid FDs.
+        for j in 0u64..64u64 { bad_buf[j] = 0u8 }
+        cmsg_test_put_hdr(mut bad_buf, 0u64, is_linux, hdr + 4u64, sol, UNIX_SCM_RIGHTS)
+        std.bytes.store_u32_le_slice(mut bad_buf, hdr, 55u32)
+        let s_trail: UnixRightsScan = unix_scan_rights(is_linux, sol, bad_buf, hdr + 5u64, mut raw_out)
+        assert s_trail.malformed && s_trail.count == 1u64 && raw_out[0] == 55i32
+        let exact_sp: u64 = unix_cmsg_space(is_linux, 4u64)
+        let s_overlen: UnixRightsScan = unix_scan_rights(is_linux, sol, bad_buf[0u64..exact_sp], exact_sp + 8u64, mut raw_out)
+        assert s_overlen.malformed && s_overlen.count == 1u64 && raw_out[0] == 55i32
+
+        // 7. raw_fds buffer overflow flags `overflowed` while keeping collected prefix intact.
+        let small_out: [i32; 2] = [-1i32; 2]
+        let s_ovf: UnixRightsScan = unix_scan_rights(is_linux, sol, multi[0u64..total_multi], total_multi, mut small_out)
+        assert !s_ovf.malformed && s_ovf.overflowed && s_ovf.count == 2u64
+        assert small_out[0] == 11i32 && small_out[1] == 22i32
+    }
+}
+
+priv fn run_unix_cmsg_fuzz_case(mut t: std.Tape) -> bool {
+    // 1. Random valid round-trip on both Linux and Darwin layouts.
+    for is_linux in [true, false] {
+        let sol: i32 = if is_linux { 1i32 } else { 0xffffi32 }
+        let n: u64 = t.pick(std.os.UNIX_MAX_RIGHTS + 1u64)
+        let cmsg: UnixCmsgBuf = UnixCmsgBuf { bytes: [0u8; 1032] }
+        let want: Vec<i32> = Vec.with_capacity<i32>(n)
+        let space: u64 = {
+            let owners: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+            for _ in 0u64..n {
+                let r: i32 = t.pick(4096u64).to_i32()
+                want.push(r)
+                owners.push_linear(std.os.from_raw(r))
+            }
+            let borrowed: Vec<std.os.BorrowedFd> = Vec.with_capacity<std.os.BorrowedFd>(n)
+            for j in 0u64..n { borrowed.push(owners.view_linear()[j].borrow()) }
+            let sp: u64 = unix_encode_rights(is_linux, sol, borrowed.view_of(), mut cmsg.bytes)
+            Vec.drain_with(move owners) { move fd => let _ = std.os.into_raw(move fd) }
+            sp
+        }
+        let raw_out: [i32; 256] = [-1i32; 256]
+        let got: UnixRightsScan = unix_scan_rights(is_linux, sol, cmsg.bytes[0u64..space], space, mut raw_out)
+        assert !got.malformed && !got.overflowed && got.count == n
+        for j in 0u64..n { assert raw_out[j] == want[j] }
+    }
+
+    // 2. Differential fuzzing across 32 structured & mutated buffers against independent reference scanner.
+    let buf: Vec<u8> = Vec.with_capacity<u8>(128u64)
+    let raw_out: Vec<i32> = Vec.with_capacity<i32>(16u64)
+    for _iter in 0u64..32u64 {
+        let is_linux: bool = t.bool()
+        let sol: i32 = if is_linux { 1i32 } else { 0xffffi32 }
+        let hdr: u64 = unix_cmsg_hdr_len(is_linux)
+        buf.clear()
+        let mode: u64 = t.pick(3u64)
+        if mode == 0u64 {
+            let blen: u64 = t.pick(96u64)
+            for _ in 0u64..blen { buf.push(t.pick(256u64).to_u8()) }
+        } else {
+            let n_hdrs: u64 = 1u64 + t.pick(3u64)
+            for h in 0u64..n_hdrs {
+                let is_r: bool = t.bool()
+                let lvl: i32 = if is_r { sol } else { if t.bool() { sol } else { 0i32 } }
+                let typ: i32 = if is_r { UNIX_SCM_RIGHTS } else { 2i32 + t.pick(3u64).to_i32() }
+                let plen: u64 = if is_r && t.pick(4u64) != 0u64 { t.pick(5u64) * 4u64 } else { t.pick(13u64) }
+                let start: u64 = buf.len()
+                let pad_sz: u64 = if (h + 1u64 < n_hdrs) || t.bool() { unix_cmsg_space(is_linux, plen) } else { hdr + plen }
+                for _ in 0u64..pad_sz { buf.push(0u8) }
+                let clen: u64 = if mode == 2u64 && t.pick(3u64) == 0u64 {
+                    match t.pick(4u64) {
+                        0u64 => 0u64,
+                        1u64 => hdr - 1u64,
+                        2u64 => hdr + plen + 2u64,
+                        _ => std.u64.MAX,
+                    }
+                } else {
+                    hdr + plen
+                }
+                cmsg_test_put_hdr(mut buf.items.slice_mut(0u64, buf.len()), start, is_linux, clen, lvl, typ)
+                for p in 0u64..plen { buf[start + hdr + p] = t.pick(256u64).to_u8() }
+            }
+            if mode == 2u64 && t.bool() {
+                let extra: u64 = 1u64 + t.pick(5u64)
+                for _ in 0u64..extra { buf.push(0xCCu8) }
+            }
+        }
+        let controllen: u64 = match t.pick(4u64) {
+            0u64 => 0u64,
+            1u64 => buf.len() + 1u64 + t.pick(12u64),
+            2u64 => if buf.len() > 0u64 { t.pick(buf.len()) } else { 0u64 },
+            _ => buf.len(),
+        }
+        let cap: u64 = t.pick(10u64)
+        raw_out.clear()
+        for _ in 0u64..cap { raw_out.push(-1i32) }
+        let got: UnixRightsScan = unix_scan_rights(
+            is_linux,
+            sol,
+            buf.view_of(),
+            controllen,
+            mut raw_out.items.slice_mut(0u64, cap),
+        )
+        let (ref_fds, ref_ovf, ref_mal): (Vec<i32>, bool, bool) = ref_scan_rights(
+            is_linux,
+            sol,
+            buf.view_of(),
+            controllen,
+            cap,
+        )
+        assert got.malformed == ref_mal
+        assert got.overflowed == ref_ovf
+        assert got.count == ref_fds.len()
+        for i in 0u64..got.count { assert raw_out[i] == ref_fds[i] }
+    }
+    true
+}
+
+test "unix_encode_rights and unix_scan_rights match independent oracle on random Linux and Darwin buffers" (seed: u64) {
+    let t: std.Tape = std.tape.fresh(seed)
+    assert run_unix_cmsg_fuzz_case(mut t)
+}
+
+/// When a kernel delivers `rx.n == 0` alongside `SCM_RIGHTS` (e.g. a 0-byte `AF_UNIX` `SOCK_DGRAM`
+/// packet with ancillary rights), `unix_recv_with_fds` must NEVER mistake it for clean EOF (`0`),
+/// closing all delivered FDs and failing `EPROTO` (within budget) or `EMSGSIZE` (truncated/excess).
+test "Linux zero-byte SCM_RIGHTS delivery fails EPROTO or EMSGSIZE (never EOF) and closes delivered FDs" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.os.Libc, std.sys.ProcSys, UnixSys } {
+        // Case 1: 0 bytes + 1 FD with max_fds == 4 -> EPROTO (not 0/EOF), closes delivered FD.
+        let sp1: UnixFdPair = UnixFdPair { first: -1i32, second: -1i32 }
+        let _ = UnixSys.socketpair_unix(std.os.AF_UNIX, std.os.SOCK_DGRAM | std.os.SOCK_CLOEXEC, 0i32, mut sp1)?
+        let tx1: std.os.Fd = std.os.from_raw(sp1.first)
+        let rx1: std.os.Fd = std.os.from_raw(sp1.second)
+        defer std.os.close_quiet(move tx1)
+        defer std.os.close_quiet(move rx1)
+        let p1: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+        let _ = std.sys.ProcSys.pipe(mut p1)?
+        let p1_r: std.os.Fd = std.os.from_raw(p1.read)
+        let p1_w: std.os.Fd = std.os.from_raw(p1.write)
+        defer std.os.close_quiet(move p1_w)
+        let sent_zero: bool = {
+            defer std.os.close_quiet(move p1_r)
+            let cmsg: UnixCmsgBuf = UnixCmsgBuf { bytes: [0u8; 1032] }
+            let ctrl_len: u64 = unix_encode_rights(true, std.os.SOL_SOCKET, [p1_r.borrow()], mut cmsg.bytes)
+            let dummy_byte: [u8; 1] = [0u8]
+            let iov: UnixIov1 = UnixIov1 { base: unix_slice_ptr(dummy_byte), len: 0u64 }
+            let msg: UnixMsgHdrLinux = UnixMsgHdrLinux {
+                name: 0u64,
+                namelen: 0u32,
+                pad0: 0u32,
+                iov: unix_iov_addr(iov),
+                iovlen: 1u64,
+                control: unix_cmsg_addr(cmsg),
+                controllen: ctrl_len,
+                flags: 0i32,
+                pad1: 0i32,
+            }
+            let r: i64 = provide { UnixMsgLinuxSys } {
+                UnixMsgLinuxSys.sendmsg(tx1.borrow().raw_fd(), msg, std.os.MSG_NOSIGNAL)?
+            }
+            r == 0i64
+        }
+        assert sent_zero
+        let into1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        into1.push_str("pre")
+        let fds1: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer Vec.drain_with(move fds1) { move fd => std.os.close_quiet(move fd) }
+        let err1: Option<i32> = try {
+            let _ = std.os.unix_recv_with_fds(rx1, mut into1, mut fds1, 16u64, 4u64)?
+            .None
+        } catch {
+            std.os.Errno { code } => .Some(code),
+        }
+        assert err1 == .Some(std.os.EPROTO)
+        assert into1.to_str_range(0u64, into1.len())? == "pre" && fds1.len_linear() == 0u64
+        let poll1: std.os.PollBatch = std.os.poll_batch(p1_w.borrow().raw_fd(), std.os.POLLOUT)
+        let _ = std.os.Libc.poll(mut poll1, std.ffi.CNfds.from_u64(1u64), 0i32)?
+        assert (poll1.items[0].revents & std.os.POLLERR) != 0i16
+
+        // Case 2: 0 bytes + 6 FDs with max_fds == 1 -> MSG_CTRUNC -> EMSGSIZE (not 0/EOF), closes delivered FDs.
+        let sp2: UnixFdPair = UnixFdPair { first: -1i32, second: -1i32 }
+        let _ = UnixSys.socketpair_unix(std.os.AF_UNIX, std.os.SOCK_DGRAM | std.os.SOCK_CLOEXEC, 0i32, mut sp2)?
+        let tx2: std.os.Fd = std.os.from_raw(sp2.first)
+        let rx2: std.os.Fd = std.os.from_raw(sp2.second)
+        defer std.os.close_quiet(move tx2)
+        defer std.os.close_quiet(move rx2)
+        let p2: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+        let _ = std.sys.ProcSys.pipe(mut p2)?
+        let p2_r: std.os.Fd = std.os.from_raw(p2.read)
+        let p2_w: std.os.Fd = std.os.from_raw(p2.write)
+        defer std.os.close_quiet(move p2_w)
+        {
+            defer std.os.close_quiet(move p2_r)
+            let b: std.os.BorrowedFd = p2_r.borrow()
+            let cmsg: UnixCmsgBuf = UnixCmsgBuf { bytes: [0u8; 1032] }
+            let ctrl_len: u64 = unix_encode_rights(true, std.os.SOL_SOCKET, [b, b, b, b, b, b], mut cmsg.bytes)
+            let dummy_byte: [u8; 1] = [0u8]
+            let iov: UnixIov1 = UnixIov1 { base: unix_slice_ptr(dummy_byte), len: 0u64 }
+            let msg: UnixMsgHdrLinux = UnixMsgHdrLinux {
+                name: 0u64,
+                namelen: 0u32,
+                pad0: 0u32,
+                iov: unix_iov_addr(iov),
+                iovlen: 1u64,
+                control: unix_cmsg_addr(cmsg),
+                controllen: ctrl_len,
+                flags: 0i32,
+                pad1: 0i32,
+            }
+            let r: i64 = provide { UnixMsgLinuxSys } {
+                UnixMsgLinuxSys.sendmsg(tx2.borrow().raw_fd(), msg, std.os.MSG_NOSIGNAL)?
+            }
+            assert r == 0i64
+        }
+        let into2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        into2.push_str("pre2")
+        let fds2: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer Vec.drain_with(move fds2) { move fd => std.os.close_quiet(move fd) }
+        let err2: Option<i32> = try {
+            let _ = std.os.unix_recv_with_fds(rx2, mut into2, mut fds2, 16u64, 1u64)?
+            .None
+        } catch {
+            std.os.Errno { code } => .Some(code),
+        }
+        assert err2 == .Some(std.os.EMSGSIZE)
+        assert into2.to_str_range(0u64, into2.len())? == "pre2" && fds2.len_linear() == 0u64
+        let poll2: std.os.PollBatch = std.os.poll_batch(p2_w.borrow().raw_fd(), std.os.POLLOUT)
+        let _ = std.os.Libc.poll(mut poll2, std.ffi.CNfds.from_u64(1u64), 0i32)?
+        assert (poll2.items[0].revents & std.os.POLLERR) != 0i16
+    }
 }
 
 namespace unix_peer_caller_tests;

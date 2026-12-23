@@ -1,0 +1,1667 @@
+/// Formal state models, temporal liveness proofs, concrete wire-codec refinement, property &
+/// differential `cmsghdr` fuzzing, fault-injected streaming simulation with Antithesis
+/// reachability coverage, and fail-first mutation gates for Unix stream `SCM_RIGHTS` descriptor
+/// transfer (`std.os.unix_send_with_fds` / `std.os.unix_recv_with_fds`, issue #796).
+///
+/// Pure (`needs {}`) so every verdict caches cleanly in `ReceiptBank`.
+namespace verify.unix_rights_spec
+
+// ============================================================================
+// Pure `cmsghdr` wire codec (Linux 8-byte & Darwin 4-byte layouts) + Oracle
+// ============================================================================
+
+/// Target POSIX ancillary wire layout.
+@derive(Eq, Hash, Show, Copy)
+pub enum WireLayout {
+    /// 64-bit Linux: 16-byte `cmsghdr` (`cmsg_len: u64`, `level: i32`, `type: i32`), 8-byte align.
+    Linux,
+    /// 64-bit Darwin: 12-byte `cmsghdr` (`cmsg_len: u32`, `level: i32`, `type: i32`), 4-byte align.
+    Darwin,
+}
+
+priv const WIRE_SOL_SOCKET_LINUX: i32 = 1i32
+priv const WIRE_SOL_SOCKET_DARWIN: i32 = 0xffffi32
+priv const WIRE_SCM_RIGHTS: i32 = 1i32
+priv const WIRE_MAX_RIGHTS: u64 = 253u64
+
+priv fn wire_sol_socket(layout: WireLayout) -> i32 {
+    match layout { .Linux => WIRE_SOL_SOCKET_LINUX, .Darwin => WIRE_SOL_SOCKET_DARWIN }
+}
+
+priv fn wire_hdr_len(layout: WireLayout) -> u64 {
+    match layout { .Linux => 16u64, .Darwin => 12u64 }
+}
+
+priv fn wire_align(layout: WireLayout, len: u64) -> u64 {
+    match layout {
+        .Linux => if len > std.u64.MAX - 7u64 { std.u64.MAX } else { (len + 7u64) & 0xffff_ffff_ffff_fff8u64 },
+        .Darwin => if len > std.u64.MAX - 3u64 { std.u64.MAX } else { (len + 3u64) & 0xffff_ffff_ffff_fffcu64 },
+    }
+}
+
+priv fn wire_cmsg_len(layout: WireLayout, payload_len: u64) -> u64 {
+    wire_hdr_len(layout) + payload_len
+}
+
+priv fn wire_cmsg_space(layout: WireLayout, payload_len: u64) -> u64 {
+    wire_hdr_len(layout) + wire_align(layout, payload_len)
+}
+
+priv fn put_u32_le(mut dst: Vec<u8>, off: u64, v: u32) {
+    dst[off] = (v & 0xffu32).to_u8()
+    dst[off + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    dst[off + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    dst[off + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn put_u64_le(mut dst: Vec<u8>, off: u64, v: u64) {
+    put_u32_le(mut dst, off, (v & 0xffff_ffffu64).to_u32())
+    put_u32_le(mut dst, off + 4u64, (v >> 32u64).to_u32())
+}
+
+priv fn get_u32_le(src: [u8], off: u64) -> u32 {
+    src[off].to_u32()
+        | (src[off + 1u64].to_u32() << 8u32)
+        | (src[off + 2u64].to_u32() << 16u32)
+        | (src[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn get_u64_le(src: [u8], off: u64) -> u64 {
+    get_u32_le(src, off).to_u64() | (get_u32_le(src, off + 4u64).to_u64() << 32u64)
+}
+
+/// Encodes one `SOL_SOCKET` / `SCM_RIGHTS` control message into a freshly zeroed `Vec<u8>` of
+/// exact length `CMSG_SPACE(fds.len() * 4)`.
+priv fn encode_cmsg_rights(layout: WireLayout, fds: [i32]) -> Vec<u8> {
+    let payload_len: u64 = fds.len() * 4u64
+    let hdr_len: u64 = wire_hdr_len(layout)
+    let clen: u64 = hdr_len + payload_len
+    let space: u64 = wire_cmsg_space(layout, payload_len)
+    let buf: Vec<u8> = Vec.filled<u8>(space, 0u8)
+    let sol: u32 = wire_sol_socket(layout).to_u32()
+    match layout {
+        .Linux => {
+            put_u64_le(mut buf, 0u64, clen)
+            put_u32_le(mut buf, 8u64, sol)
+            put_u32_le(mut buf, 12u64, WIRE_SCM_RIGHTS.to_u32())
+        },
+        .Darwin => {
+            put_u32_le(mut buf, 0u64, clen.to_u32())
+            put_u32_le(mut buf, 4u64, sol)
+            put_u32_le(mut buf, 8u64, WIRE_SCM_RIGHTS.to_u32())
+        },
+    }
+    for i in 0u64..fds.len() {
+        put_u32_le(mut buf, hdr_len + i * 4u64, fds[i].to_u32())
+    }
+    buf
+}
+
+/// Outcome of scanning a `recvmsg(2)` control buffer for `SCM_RIGHTS` descriptors.
+@derive(Eq, Show)
+pub struct ScanResult {
+    pub fds: Vec<i32>,
+    pub overflowed: bool,
+    pub malformed: bool,
+}
+
+/// Implementation-under-test scanner following the exact `std/os/unix.blood` algorithm.
+priv fn scan_cmsg_rights(layout: WireLayout, buf: [u8], controllen: u64, cap: u64) -> ScanResult {
+    let fds: Vec<i32> = []
+    if controllen == 0u64 {
+        return ScanResult { fds, overflowed: false, malformed: false }
+    }
+    let hdr_len: u64 = wire_hdr_len(layout)
+    let sol: i32 = wire_sol_socket(layout)
+    let malformed: bool = controllen > buf.len()
+    let lim: u64 = if controllen > buf.len() { buf.len() } else { controllen }
+    let overflowed: bool = false
+    let off: u64 = 0u64
+    while off < lim {
+        if lim - off < hdr_len {
+            malformed = true
+            break
+        }
+        let clen: u64 = match layout {
+            .Linux => get_u64_le(buf, off),
+            .Darwin => get_u32_le(buf, off).to_u64(),
+        }
+        let level: i32 = match layout {
+            .Linux => get_u32_le(buf, off + 8u64).to_i32(),
+            .Darwin => get_u32_le(buf, off + 4u64).to_i32(),
+        }
+        let ctype: i32 = match layout {
+            .Linux => get_u32_le(buf, off + 12u64).to_i32(),
+            .Darwin => get_u32_le(buf, off + 8u64).to_i32(),
+        }
+        if clen < hdr_len || clen > lim - off {
+            malformed = true
+            break
+        }
+        if level == sol && ctype == WIRE_SCM_RIGHTS {
+            let data_len: u64 = clen - hdr_len
+            if (data_len & 3u64) != 0u64 {
+                malformed = true
+            }
+            let n_here: u64 = data_len / 4u64
+            for i in 0u64..n_here {
+                let raw: i32 = get_u32_le(buf, off + hdr_len + i * 4u64).to_i32()
+                if raw < 0i32 {
+                    malformed = true
+                } else if fds.len() < cap {
+                    fds.push(raw)
+                } else {
+                    overflowed = true
+                }
+            }
+        }
+        let step: u64 = wire_align(layout, clen)
+        if step < clen {
+            malformed = true
+            break
+        }
+        if step > lim - off {
+            if off + clen != lim {
+                malformed = true
+            }
+            break
+        }
+        off += step
+    }
+    ScanResult { fds, overflowed, malformed }
+}
+
+/// Independent POSIX `cmsg(3)` / RFC 3542 reference oracle written via recursive header walking
+/// (`CMSG_FIRSTHDR` / `CMSG_NXTHDR` semantics with explicit stride arithmetic).
+priv fn oracle_scan_cmsg_rights(layout: WireLayout, buf: [u8], controllen: u64, cap: u64) -> ScanResult {
+    let fds: Vec<i32> = []
+    if controllen == 0u64 {
+        return ScanResult { fds, overflowed: false, malformed: false }
+    }
+    let is_linux: bool = layout is .Linux
+    let align_sz: u64 = if is_linux { 8u64 } else { 4u64 }
+    let hdr_sz: u64 = if is_linux { 16u64 } else { 12u64 }
+    let sol: i32 = if is_linux { WIRE_SOL_SOCKET_LINUX } else { WIRE_SOL_SOCKET_DARWIN }
+    let bad: bool = controllen > buf.len()
+    let end: u64 = std.num.min<u64>(controllen, buf.len())
+    let over: bool = false
+    loop (pos: u64 = 0u64) {
+        if pos >= end { break () }
+        let rem: u64 = end - pos
+        if rem < hdr_sz {
+            bad = true
+            break ()
+        }
+        let (clen, level, ctype): (u64, i32, i32) = if is_linux {
+            (get_u64_le(buf, pos), get_u32_le(buf, pos + 8u64).to_i32(), get_u32_le(buf, pos + 12u64).to_i32())
+        } else {
+            (get_u32_le(buf, pos).to_u64(), get_u32_le(buf, pos + 4u64).to_i32(), get_u32_le(buf, pos + 8u64).to_i32())
+        }
+        if clen < hdr_sz || clen > rem {
+            bad = true
+            break ()
+        }
+        if level == sol && ctype == WIRE_SCM_RIGHTS {
+            let payload: u64 = clen - hdr_sz
+            if (payload % 4u64) != 0u64 {
+                bad = true
+            }
+            let n_ints: u64 = payload / 4u64
+            let data_off: u64 = pos + hdr_sz
+            for idx in 0u64..n_ints {
+                let val: i32 = get_u32_le(buf, data_off + idx * 4u64).to_i32()
+                if val < 0i32 {
+                    bad = true
+                } else if fds.len() < cap {
+                    fds.push(val)
+                } else {
+                    over = true
+                }
+            }
+        }
+        let rem_mod: u64 = clen % align_sz
+        let pad: u64 = if rem_mod == 0u64 { 0u64 } else { align_sz - rem_mod }
+        if std.u64.MAX - clen < pad {
+            bad = true
+            break ()
+        }
+        let padded: u64 = clen + pad
+        if padded > rem {
+            if clen != rem {
+                bad = true
+            }
+            break ()
+        }
+        continue(pos + padded)
+    }
+    ScanResult { fds, overflowed: over, malformed: bad }
+}
+
+// ============================================================================
+// Model 1: Unix Stream + SCM_RIGHTS Protocol & FD Conservation (`Model<S, A>`)
+// ============================================================================
+
+/// Protocol lifecycle phase of a Unix stream connection with `SCM_RIGHTS` transfer.
+@derive(Eq, Hash, Show, verify.Statechart, Copy)
+pub enum RightsPhase {
+    @verify.Statechart(initial: true, label: "Open")
+    Open,
+    @verify.Statechart(label: "Half-Closed")
+    HalfClosed,
+    @verify.Statechart(label: "Peer EOF")
+    PeerEof,
+    @verify.Statechart(label: "Desynced Fatal")
+    DesyncedFatal,
+    @verify.Statechart(terminal: true, label: "Closed")
+    Closed,
+    @verify.Statechart(terminal: true, label: "Corrupt Leaked")
+    CorruptLeaked,
+}
+
+/// Packed FIFO sequence of up to 3 FD tags (`1`, `2`, `3`):
+/// bits `0..2` = slot 0, `2..4` = slot 1, `4..6` = slot 2, `6..8` = count (`0..=3`).
+priv fn pack_len(p: u8) -> u8 { (p >> 6u8) & 3u8 }
+priv fn pack_at(p: u8, idx: u8) -> u8 { (p >> (idx * 2u8)) & 3u8 }
+priv fn pack1(a: u8) -> u8 { (1u8 << 6u8) | (a & 3u8) }
+priv fn pack2(a: u8, b: u8) -> u8 { (2u8 << 6u8) | (a & 3u8) | ((b & 3u8) << 2u8) }
+priv fn pack3(a: u8, b: u8, c: u8) -> u8 {
+    (3u8 << 6u8) | (a & 3u8) | ((b & 3u8) << 2u8) | ((c & 3u8) << 4u8)
+}
+
+priv fn pack_append(dst: u8, src: u8) -> u8 {
+    let out: u8 = dst
+    let sn: u8 = pack_len(src)
+    for i in 0u8..sn {
+        let dn: u8 = pack_len(out)
+        if dn < 3u8 {
+            let tag: u8 = pack_at(src, i)
+            let bits: u8 = (out & 0x3fu8) | ((tag & 3u8) << (dn * 2u8))
+            out = ((dn + 1u8) << 6u8) | bits
+        }
+    }
+    out
+}
+
+priv fn pack_is_prefix(sub: u8, whole: u8) -> bool {
+    let sn: u8 = pack_len(sub)
+    let wn: u8 = pack_len(whole)
+    if sn > wn { return false }
+    for i in 0u8..sn {
+        if pack_at(sub, i) != pack_at(whole, i) { return false }
+    }
+    true
+}
+
+/// How many FDs fit in `recvmsg`'s control buffer for caller budget `max_fds` under `layout`.
+/// Matches `std/os/unix.blood`: `max_fds == 0` allocates a 1-FD probe buffer, and on Linux
+/// 8-byte `CMSG_ALIGN` rounds `CMSG_SPACE(4)` to 24 bytes which holds **2** ints without `MSG_CTRUNC`.
+priv fn kernel_cmsg_fd_cap(layout: WireLayout, max_fds: u8) -> u8 {
+    let req: u64 = if max_fds == 0u8 { 1u64 } else { max_fds.to_u64() }
+    let space: u64 = wire_cmsg_space(layout, req * 4u64)
+    let hdr: u64 = wire_hdr_len(layout)
+    ((space - hdr) / 4u64).to_u8()
+}
+
+/// Explicit bug mutants for the fail-first mutation gate (Model 4).
+@derive(Eq, Copy)
+pub enum RightsBug {
+    None,
+    /// Re-attaches FDs on tail send after a short write -> duplicated rights!
+    DuplicateRightsOnRetry,
+    /// Drops partially delivered FDs without closing them on `MSG_CTRUNC` -> leak!
+    LeakOnCtrunc,
+    /// Drops extra delivered FDs without closing them when Linux alignment padding delivers > `max_fds` -> leak!
+    LeakOnAlignPadExtra,
+    /// Silently discards incoming FDs when `max_fds == 0` instead of failing `EMSGSIZE`!
+    SilentDropZeroBudget,
+    /// Appends bytes to `into` before checking truncation/excess without rollback!
+    PartialAppendNoRollback,
+    /// Reports 0-byte `MSG_CTRUNC` as clean EOF (`0`) instead of `EMSGSIZE`!
+    CtruncReportedAsEof,
+    /// Omits `MSG_CMSG_CLOEXEC` / `FD_CLOEXEC` on received descriptors!
+    MissingCloexec,
+    /// Closes sender's borrowed FD during `send_with_fds` instead of borrowing!
+    ConsumeSenderFdOnSend,
+}
+
+/// Compact `Copy` state (`<= 32` bytes) of the Unix stream + `SCM_RIGHTS` protocol & ghost FD ledger.
+@derive(Eq, Hash, Show, verify.Statechart, Copy)
+pub struct RightsState {
+    pub phase: RightsPhase,
+    pub frames_started: u8,
+    pub send_rem_bytes: u8,
+    pub send_fds_pack: u8,
+    pub rights_sent: bool,
+    pub sender_open_mask: u8,
+    pub seg0_bytes: u8,
+    pub seg0_fds: u8,
+    pub seg1_bytes: u8,
+    pub seg1_fds: u8,
+    pub recv_bytes: u8,
+    pub recv_fds_pack: u8,
+    pub sent_fifo_pack: u8,
+    pub total_minted: u8,
+    pub in_kernel: u8,
+    pub recv_owned: u8,
+    pub closed_fds: u8,
+    pub leaked_fds: u8,
+    pub double_closed: u8,
+    pub uncloexec_fds: u8,
+    pub duplicated_rights: bool,
+    pub partial_unrolled: bool,
+    pub ctrunc_as_eof: bool,
+    pub silent_drop_zero: bool,
+    pub fifo_broken: bool,
+}
+
+/// Protocol actions covering framing, short writes, retries, `WouldBlock`, `EINTR`, `max_fds`
+/// budgets, `MSG_CTRUNC` (including 0-byte `MSG_CTRUNC`), EOF, and teardown.
+@derive(Eq, Hash, Show, Copy)
+pub enum RightsAct {
+    /// Start Frame 0: 2 bytes + `[FD1, FD2]` (hits Linux align-padding extra-FD trap on `max_fds == 1`).
+    BeginFrame2,
+    /// Start Frame 0: 2 bytes + `[FD1, FD2, FD3]` (hits `MSG_CTRUNC` on `max_fds == 0 | 1`).
+    BeginFrame3,
+    /// Start adjacent Frame 1: 2 bytes + `[FD3]` (distinct FD set behind Frame 0).
+    BeginFrame1,
+    /// `sendmsg` accepts all remaining bytes (and pending FDs once if `!rights_sent`).
+    SendFull,
+    /// `sendmsg` short-writes 1 of 2 remaining bytes and accepts pending FDs once (`rights_sent = true`).
+    SendShort,
+    /// `sendmsg` hits full non-blocking send buffer (`EAGAIN`), transferring 0 bytes and 0 FDs.
+    SendWouldBlock,
+    /// `sendmsg` interrupted (`EINTR`) before progress -> retries cleanly.
+    SendEintr,
+    /// `send_with_fds([], [fd])` rejected (`EINVAL`) before syscall.
+    SendZeroBytesWithFds,
+    /// Sender closes write end (`shutdown_write` / `close`).
+    SenderClose,
+    /// `recv_with_fds(max_bytes, max_fds)`.
+    Recv { max_bytes: u8, max_fds: u8 },
+    /// `recvmsg` interrupted (`EINTR`) before progress -> retries cleanly.
+    RecvEintr,
+    /// Kernel delivers 0 payload bytes with `MSG_CTRUNC` set (must fail `EMSGSIZE`, never EOF).
+    RecvZeroByteCtrunc,
+    /// Receiver closes owned FDs and disconnects after `PeerEof` or `DesyncedFatal`.
+    CloseAndDrain,
+    /// Terminal stutter in `Closed`.
+    Idle,
+}
+
+/// Observable per-step API result checked by `Spec.refine_out`.
+@derive(Eq, Show, Copy)
+pub enum StepOut {
+    None,
+    OkUnit,
+    OkBytes { n: u8 },
+    Eof,
+    ErrWouldBlock,
+    ErrEintrRetry,
+    ErrMsgSize,
+    ErrInval,
+}
+
+@derive(Copy)
+pub struct RightsModel {
+    pub layout: WireLayout,
+    pub bug: RightsBug,
+}
+
+priv fn rights_init_state() -> RightsState {
+    RightsState {
+        phase: .Open,
+        frames_started: 0u8,
+        send_rem_bytes: 0u8,
+        send_fds_pack: 0u8,
+        rights_sent: false,
+        sender_open_mask: 7u8,
+        seg0_bytes: 0u8,
+        seg0_fds: 0u8,
+        seg1_bytes: 0u8,
+        seg1_fds: 0u8,
+        recv_bytes: 0u8,
+        recv_fds_pack: 0u8,
+        sent_fifo_pack: 0u8,
+        total_minted: 0u8,
+        in_kernel: 0u8,
+        recv_owned: 0u8,
+        closed_fds: 0u8,
+        leaked_fds: 0u8,
+        double_closed: 0u8,
+        uncloexec_fds: 0u8,
+        duplicated_rights: false,
+        partial_unrolled: false,
+        ctrunc_as_eof: false,
+        silent_drop_zero: false,
+        fifo_broken: false,
+    }
+}
+
+priv fn enqueue_seg(s: RightsState, bytes: u8, fds: u8) -> Option<RightsState> {
+    let n = s
+    if n.seg0_bytes == 0u8 {
+        n.seg0_bytes = bytes
+        n.seg0_fds = fds
+        .Some(n)
+    } else if n.seg1_bytes == 0u8 {
+        n.seg1_bytes = bytes
+        n.seg1_fds = fds
+        .Some(n)
+    } else {
+        .None
+    }
+}
+
+priv fn queue_has_room(s: RightsState) -> bool {
+    s.seg0_bytes == 0u8 || s.seg1_bytes == 0u8
+}
+
+priv fn step_rights_with_out(m: RightsModel, s: RightsState, a: RightsAct) -> Option<(RightsState, StepOut)> {
+    match a {
+        .BeginFrame2 => {
+            if !(s.phase is .Open) || s.frames_started != 0u8 || s.send_rem_bytes != 0u8 { return .None }
+            let n = RightsState {
+                frames_started: 1u8,
+                send_rem_bytes: 2u8,
+                send_fds_pack: pack2(1u8, 2u8),
+                rights_sent: false,
+                ..s
+            }
+            .Some((n, .OkUnit))
+        },
+        .BeginFrame3 => {
+            if !(s.phase is .Open) || s.frames_started != 0u8 || s.send_rem_bytes != 0u8 { return .None }
+            let n = RightsState {
+                frames_started: 2u8,
+                send_rem_bytes: 2u8,
+                send_fds_pack: pack3(1u8, 2u8, 3u8),
+                rights_sent: false,
+                ..s
+            }
+            .Some((n, .OkUnit))
+        },
+        .BeginFrame1 => {
+            if !(s.phase is .Open) || s.frames_started != 1u8 || s.send_rem_bytes != 0u8 { return .None }
+            let n = RightsState {
+                frames_started: 2u8,
+                send_rem_bytes: 2u8,
+                send_fds_pack: pack1(3u8),
+                rights_sent: false,
+                ..s
+            }
+            .Some((n, .OkUnit))
+        },
+        .SendFull => {
+            if !(s.phase is .Open) || s.send_rem_bytes == 0u8 || !queue_has_room(s) { return .None }
+            let send_n: u8 = s.send_rem_bytes
+            let reattach_bug: bool = s.rights_sent && pack_len(s.send_fds_pack) > 0u8 && (m.bug is .DuplicateRightsOnRetry)
+            let attach: u8 = if !s.rights_sent || reattach_bug { s.send_fds_pack } else { 0u8 }
+            let attach_cnt: u8 = pack_len(attach)
+            let .Some(queued) = enqueue_seg(s, send_n, attach) else { return .None }
+            let n = queued
+            n.send_rem_bytes = 0u8
+            n.send_fds_pack = 0u8
+            n.rights_sent = false
+            n.total_minted += attach_cnt
+            n.in_kernel += attach_cnt
+            if !reattach_bug && attach_cnt > 0u8 {
+                n.sent_fifo_pack = pack_append(n.sent_fifo_pack, attach)
+            }
+            if reattach_bug {
+                n.duplicated_rights = true
+            }
+            if attach_cnt > 0u8 && (m.bug is .ConsumeSenderFdOnSend) {
+                n.sender_open_mask = 0u8
+            }
+            .Some((n, .OkBytes { n: send_n }))
+        },
+        .SendShort => {
+            if !(s.phase is .Open) || s.send_rem_bytes != 2u8 || !queue_has_room(s) { return .None }
+            let attach: u8 = if !s.rights_sent { s.send_fds_pack } else { 0u8 }
+            let attach_cnt: u8 = pack_len(attach)
+            let .Some(queued) = enqueue_seg(s, 1u8, attach) else { return .None }
+            let n = queued
+            n.send_rem_bytes = 1u8
+            n.rights_sent = true
+            n.total_minted += attach_cnt
+            n.in_kernel += attach_cnt
+            if attach_cnt > 0u8 {
+                n.sent_fifo_pack = pack_append(n.sent_fifo_pack, attach)
+            }
+            if attach_cnt > 0u8 && (m.bug is .ConsumeSenderFdOnSend) {
+                n.sender_open_mask = 0u8
+            }
+            .Some((n, .OkBytes { n: 1u8 }))
+        },
+        .SendWouldBlock => {
+            if !(s.phase is .Open) || s.send_rem_bytes == 0u8 || queue_has_room(s) { return .None }
+            .Some((s, .ErrWouldBlock))
+        },
+        .SendEintr => {
+            if !(s.phase is .Open) || s.send_rem_bytes == 0u8 { return .None }
+            .Some((s, .ErrEintrRetry))
+        },
+        .SendZeroBytesWithFds => {
+            if !(s.phase is .Open) { return .None }
+            .Some((s, .ErrInval))
+        },
+        .SenderClose => {
+            if !(s.phase is .Open) || s.send_rem_bytes != 0u8 { return .None }
+            .Some((RightsState { phase: .HalfClosed, ..s }, .OkUnit))
+        },
+        .Recv { max_bytes, max_fds } => {
+            if !(s.phase is .Open | .HalfClosed) { return .None }
+            if max_bytes == 0u8 { return .Some((s, .ErrInval)) }
+            if s.seg0_bytes == 0u8 {
+                if s.phase is .Open {
+                    return .Some((s, .ErrWouldBlock))
+                } else {
+                    return .Some((RightsState { phase: .PeerEof, ..s }, .Eof))
+                }
+            }
+            // Kernel serves only seg0 (ancillary barrier prevents merging seg1's rights).
+            let take: u8 = if max_bytes < s.seg0_bytes { max_bytes } else { s.seg0_bytes }
+            let incoming_pack: u8 = s.seg0_fds
+            let incoming_cnt: u8 = pack_len(incoming_pack)
+            let cap_fds: u8 = kernel_cmsg_fd_cap(m.layout, max_fds)
+            let delivered: u8 = if incoming_cnt <= cap_fds { incoming_cnt } else { cap_fds }
+            let truncated: u8 = incoming_cnt - delivered
+            let ctrunc: bool = truncated > 0u8
+            let excess: bool = delivered > max_fds
+
+            let n = s
+            // Advance kernel seg0 regardless of whether receiver rejects after recvmsg.
+            let rem0: u8 = n.seg0_bytes - take
+            if rem0 == 0u8 {
+                n.seg0_bytes = n.seg1_bytes
+                n.seg0_fds = n.seg1_fds
+                n.seg1_bytes = 0u8
+                n.seg1_fds = 0u8
+            } else {
+                n.seg0_bytes = rem0
+                n.seg0_fds = 0u8
+            }
+            n.in_kernel -= incoming_cnt
+            // Kernel immediately closes any FDs that did not fit into cmsg_buf.
+            n.closed_fds += truncated
+
+            // Bug mutant: silently dropping rights when max_fds == 0.
+            if max_fds == 0u8 && incoming_cnt > 0u8 && (m.bug is .SilentDropZeroBudget) {
+                n.closed_fds += delivered
+                n.recv_bytes += take
+                n.silent_drop_zero = true
+                return .Some((n, .OkBytes { n: take }))
+            }
+
+            if ctrunc || excess {
+                let leak_this: bool = (ctrunc && (m.bug is .LeakOnCtrunc))
+                    || (!ctrunc && excess && max_fds > 0u8 && (m.bug is .LeakOnAlignPadExtra))
+                if leak_this {
+                    n.leaked_fds += delivered
+                } else {
+                    n.closed_fds += delivered
+                }
+                if m.bug is .PartialAppendNoRollback {
+                    n.recv_bytes += take
+                    n.partial_unrolled = true
+                }
+                n.phase = .DesyncedFatal
+                return .Some((n, .ErrMsgSize))
+            }
+
+            // Success path: bytes and FDs both committed cleanly.
+            n.recv_bytes += take
+            n.recv_owned += delivered
+            if delivered > 0u8 {
+                n.recv_fds_pack = pack_append(n.recv_fds_pack, incoming_pack)
+                if !pack_is_prefix(n.recv_fds_pack, n.sent_fifo_pack) {
+                    n.fifo_broken = true
+                }
+                if m.bug is .MissingCloexec {
+                    n.uncloexec_fds += delivered
+                }
+            }
+            .Some((n, .OkBytes { n: take }))
+        },
+        .RecvEintr => {
+            if !(s.phase is .Open | .HalfClosed) || s.seg0_bytes == 0u8 { return .None }
+            .Some((s, .ErrEintrRetry))
+        },
+        .RecvZeroByteCtrunc => {
+            if !(s.phase is .Open | .HalfClosed) || s.seg0_bytes == 0u8 || pack_len(s.seg0_fds) == 0u8 {
+                return .None
+            }
+            let incoming_cnt: u8 = pack_len(s.seg0_fds)
+            let n = s
+            n.seg0_fds = 0u8
+            n.in_kernel -= incoming_cnt
+            // 1 FD delivered, rest truncated by kernel on 0-byte MSG_CTRUNC.
+            let delivered: u8 = 1u8
+            let truncated: u8 = incoming_cnt - delivered
+            n.closed_fds += truncated
+            if m.bug is .LeakOnCtrunc {
+                n.leaked_fds += delivered
+            } else {
+                n.closed_fds += delivered
+            }
+            if m.bug is .CtruncReportedAsEof {
+                n.ctrunc_as_eof = true
+                n.phase = .PeerEof
+                return .Some((n, .Eof))
+            }
+            n.phase = .DesyncedFatal
+            .Some((n, .ErrMsgSize))
+        },
+        .CloseAndDrain => {
+            if !(s.phase is .PeerEof | .DesyncedFatal) { return .None }
+            let n = s
+            n.closed_fds += n.recv_owned + n.in_kernel
+            n.recv_owned = 0u8
+            n.in_kernel = 0u8
+            n.recv_fds_pack = 0u8
+            n.seg0_bytes = 0u8
+            n.seg0_fds = 0u8
+            n.seg1_bytes = 0u8
+            n.seg1_fds = 0u8
+            n.send_rem_bytes = 0u8
+            n.send_fds_pack = 0u8
+            n.rights_sent = false
+            n.phase = .Closed
+            .Some((n, .OkUnit))
+        },
+        .Idle => {
+            if s.phase is .Closed { .Some((s, .OkUnit)) } else { .None }
+        },
+    }
+}
+
+impl verify.Model<RightsState, RightsAct> for RightsModel {
+    fn init(_m: Self, mut out: Vec<RightsState>) {
+        out.push(rights_init_state())
+    }
+
+    fn actions(_m: Self, s: RightsState, mut out: Vec<RightsAct>) {
+        match s.phase {
+            .Open => {
+                if s.send_rem_bytes == 0u8 {
+                    if s.frames_started == 0u8 {
+                        out.push(.BeginFrame2)
+                        out.push(.BeginFrame3)
+                    } else if s.frames_started == 1u8 {
+                        out.push(.BeginFrame1)
+                    }
+                    out.push(.SenderClose)
+                } else if queue_has_room(s) {
+                    out.push(.SendFull)
+                    if s.send_rem_bytes == 2u8 {
+                        out.push(.SendShort)
+                    }
+                    out.push(.SendEintr)
+                } else {
+                    out.push(.SendWouldBlock)
+                }
+                out.push(.SendZeroBytesWithFds)
+                if s.seg0_bytes == 0u8 {
+                    out.push(.Recv { max_bytes: 2u8, max_fds: 3u8 })
+                } else {
+                    out.push(.Recv { max_bytes: 1u8, max_fds: 3u8 })
+                    out.push(.Recv { max_bytes: 2u8, max_fds: 3u8 })
+                    out.push(.Recv { max_bytes: 2u8, max_fds: 1u8 })
+                    out.push(.Recv { max_bytes: 2u8, max_fds: 0u8 })
+                    out.push(.RecvEintr)
+                    if pack_len(s.seg0_fds) > 0u8 {
+                        out.push(.RecvZeroByteCtrunc)
+                    }
+                }
+            },
+            .HalfClosed => {
+                if s.seg0_bytes == 0u8 {
+                    out.push(.Recv { max_bytes: 2u8, max_fds: 3u8 })
+                } else {
+                    out.push(.Recv { max_bytes: 1u8, max_fds: 3u8 })
+                    out.push(.Recv { max_bytes: 2u8, max_fds: 3u8 })
+                    out.push(.Recv { max_bytes: 2u8, max_fds: 1u8 })
+                    out.push(.Recv { max_bytes: 2u8, max_fds: 0u8 })
+                    out.push(.RecvEintr)
+                    if pack_len(s.seg0_fds) > 0u8 {
+                        out.push(.RecvZeroByteCtrunc)
+                    }
+                }
+            },
+            .PeerEof | .DesyncedFatal => {
+                out.push(.CloseAndDrain)
+            },
+            .Closed => {
+                out.push(.Idle)
+            },
+            .CorruptLeaked => (),
+        }
+    }
+
+    fn step(m: Self, s: RightsState, a: RightsAct) -> Option<RightsState> {
+        match step_rights_with_out(m, s, a) {
+            .Some((next, _)) => .Some(next),
+            .None => .None,
+        }
+    }
+
+    fn check(_m: Self, s: RightsState, mut broken: Vec<verify.FailureId>) {
+        if s.phase is .CorruptLeaked {
+            broken.push(verify.FailureId.invariant("phase", .Custom("corrupt_leaked")))
+        }
+        if s.leaked_fds > 0u8 {
+            broken.push(verify.FailureId.invariant("fd", .Custom("leak")))
+        }
+        if s.double_closed > 0u8 {
+            broken.push(verify.FailureId.invariant("fd", .Custom("double_close")))
+        }
+        if s.sender_open_mask != 7u8 {
+            broken.push(verify.FailureId.invariant("fd", .Custom("sender_consumed")))
+        }
+        if s.duplicated_rights {
+            broken.push(verify.FailureId.invariant("rights", .Custom("duplicated_rights")))
+        }
+        if s.uncloexec_fds > 0u8 {
+            broken.push(verify.FailureId.invariant("fd", .Custom("missing_cloexec")))
+        }
+        if s.partial_unrolled {
+            broken.push(verify.FailureId.invariant("recv", .Custom("partial_unrolled_err")))
+        }
+        if s.ctrunc_as_eof {
+            broken.push(verify.FailureId.invariant("recv", .Custom("ctrunc_as_eof")))
+        }
+        if s.silent_drop_zero {
+            broken.push(verify.FailureId.invariant("budget", .Custom("silent_drop_zero_budget")))
+        }
+        if s.fifo_broken {
+            broken.push(verify.FailureId.invariant("rights", .Custom("fifo_broken")))
+        }
+        // Strict FD conservation across InKernel + ReceiverOwned + Closed + Leaked == Minted.
+        let accounted: u8 = s.in_kernel + s.recv_owned + s.closed_fds + s.leaked_fds
+        if accounted != s.total_minted {
+            broken.push(verify.FailureId.invariant("fd", .Custom("conservation")))
+        }
+        // In-kernel FD counter must match queued segments exactly.
+        if s.in_kernel != pack_len(s.seg0_fds) + pack_len(s.seg1_fds) {
+            broken.push(verify.FailureId.invariant("fd", .Custom("kernel_accounting")))
+        }
+        // Terminal `Closed` state must hold zero live kernel or receiver FDs.
+        if s.phase is .Closed && (s.in_kernel != 0u8 || s.recv_owned != 0u8) {
+            broken.push(verify.FailureId.invariant("fd", .Custom("unclosed_at_exit")))
+        }
+    }
+}
+
+impl verify.Named<RightsAct> for RightsModel {
+    fn action_name(_m: Self, a: RightsAct) -> str {
+        match a {
+            .BeginFrame2 => "begin_frame2",
+            .BeginFrame3 => "begin_frame3",
+            .BeginFrame1 => "begin_frame1",
+            .SendFull => "send_full",
+            .SendShort => "send_short",
+            .SendWouldBlock => "send_would_block",
+            .SendEintr => "send_eintr",
+            .SendZeroBytesWithFds => "send_zero_with_fds",
+            .SenderClose => "sender_close",
+            .Recv { max_bytes, max_fds } => "recv(${max_bytes},${max_fds})",
+            .RecvEintr => "recv_eintr",
+            .RecvZeroByteCtrunc => "recv_zero_ctrunc",
+            .CloseAndDrain => "close_and_drain",
+            .Idle => "idle",
+        }
+    }
+}
+
+// ============================================================================
+// Temporal Liveness (`verify.Temporal`) under Weak Fairness
+// ============================================================================
+
+@derive(Eq, Hash, Copy)
+pub enum RightsPred {
+    HasQueuedData,
+    QueueDrainedOrFatal,
+    PostEofOrFatal,
+    ClosedClean,
+}
+
+@derive(Eq, Hash, Copy)
+pub enum RightsLaw {
+    SendProgress,
+    RecvProgress,
+    CloseProgress,
+}
+
+impl verify.Temporal<RightsState, RightsAct, RightsPred, RightsLaw> for RightsModel {
+    fn holds(_m: Self, p: RightsPred, s: RightsState) -> bool {
+        match p {
+            .HasQueuedData => s.seg0_bytes > 0u8 || s.send_rem_bytes > 0u8,
+            .QueueDrainedOrFatal => (s.seg0_bytes == 0u8 && s.send_rem_bytes == 0u8) || (s.phase is .DesyncedFatal | .Closed),
+            .PostEofOrFatal => s.phase is .PeerEof | .DesyncedFatal,
+            .ClosedClean => s.phase is .Closed && s.recv_owned == 0u8 && s.in_kernel == 0u8,
+        }
+    }
+
+    fn law(_m: Self, a: RightsAct) -> Option<RightsLaw> {
+        match a {
+            .SendFull | .SendShort | .SenderClose => .Some(.SendProgress),
+            // Note: Recv(1,3) is only offered when seg0_bytes > 0 (guaranteed progress), and
+            // Recv(2,3) in HalfClosed makes progress (drains bytes or hits PeerEof).
+            .Recv { max_bytes: 1u8, max_fds: 3u8 } => .Some(.RecvProgress),
+            .CloseAndDrain => .Some(.CloseProgress),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, law: RightsLaw) -> u8 {
+        match law {
+            .SendProgress => 0u8,
+            .RecvProgress => 1u8,
+            .CloseProgress => 2u8,
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<RightsPred>>, mut fair: Vec<verify.Fairness<RightsLaw>>) {
+        props.push(.LeadsTo { trigger: .HasQueuedData, response: .QueueDrainedOrFatal })
+        props.push(.LeadsTo { trigger: .PostEofOrFatal, response: .ClosedClean })
+        fair.push(.Weak { law: .SendProgress })
+        fair.push(.Weak { law: .RecvProgress })
+        fair.push(.Weak { law: .CloseProgress })
+    }
+}
+
+// ============================================================================
+// Concrete Byte + Wire `cmsghdr` Stream SUT (`verify.Sut` + `verify.Snapshot`)
+// ============================================================================
+
+@derive(Eq)
+pub struct WireSegment {
+    pub data: Vec<u8>,
+    pub cmsg_wire: Vec<u8>,
+    pub fd_count: u8,
+}
+
+@derive(Eq)
+pub struct ConcreteSnap {
+    pub layout: WireLayout,
+    pub phase: RightsPhase,
+    pub frames_started: u8,
+    pub send_bytes: Vec<u8>,
+    pub send_fds: Vec<i32>,
+    pub rights_sent: bool,
+    pub sender_open_mask: u8,
+    pub segs: Vec<WireSegment>,
+    pub into: Vec<u8>,
+    pub recv_fds: Vec<i32>,
+    pub recv_cloexec: Vec<bool>,
+    pub sent_fifo: Vec<i32>,
+    pub total_minted: u8,
+    pub closed_fds: u8,
+}
+
+/// Concrete byte+FD stream SUT using REAL `cmsghdr` wire encoding & scanning on both Linux (8B)
+/// and Darwin (4B) layouts. `last_out` is intentionally excluded from `Snapshot` and `observe`.
+pub struct ConcreteRightsSut {
+    pub layout: WireLayout,
+    pub phase: RightsPhase,
+    pub frames_started: u8,
+    pub send_bytes: Vec<u8>,
+    pub send_fds: Vec<i32>,
+    pub rights_sent: bool,
+    pub sender_open_mask: u8,
+    pub segs: Vec<WireSegment>,
+    pub into: Vec<u8>,
+    pub recv_fds: Vec<i32>,
+    pub recv_cloexec: Vec<bool>,
+    pub sent_fifo: Vec<i32>,
+    pub total_minted: u8,
+    pub closed_fds: u8,
+    pub last_out: StepOut,
+}
+
+pub fn ConcreteRightsSut.fresh(layout: WireLayout) -> ConcreteRightsSut {
+    ConcreteRightsSut {
+        layout,
+        phase: .Open,
+        frames_started: 0u8,
+        send_bytes: [],
+        send_fds: [],
+        rights_sent: false,
+        sender_open_mask: 7u8,
+        segs: [],
+        into: [],
+        recv_fds: [],
+        recv_cloexec: [],
+        sent_fifo: [],
+        total_minted: 0u8,
+        closed_fds: 0u8,
+        last_out: .None,
+    }
+}
+
+priv fn pack_from_i32_vec(xs: [i32]) -> u8 {
+    let out: u8 = 0u8
+    for i in 0u64..xs.len() {
+        if i < 3u64 {
+            let tag: u8 = (xs[i] & 3i32).to_u8()
+            out = (((i + 1u64).to_u8()) << 6u8) | (out & 0x3fu8) | (tag << (i.to_u8() * 2u8))
+        }
+    }
+    out
+}
+
+priv fn seg_fds_pack(layout: WireLayout, seg: WireSegment) -> u8 {
+    if seg.cmsg_wire.len() == 0u64 { return 0u8 }
+    let scan: ScanResult = scan_cmsg_rights(layout, seg.cmsg_wire.view_of(), seg.cmsg_wire.len(), 8u64)
+    pack_from_i32_vec(scan.fds.view_of())
+}
+
+impl verify.Snapshot<ConcreteSnap> for ConcreteRightsSut {
+    fn save(sut: Self) -> ConcreteSnap {
+        ConcreteSnap {
+            layout: sut.layout,
+            phase: sut.phase,
+            frames_started: sut.frames_started,
+            send_bytes: sut.send_bytes.clone(),
+            send_fds: sut.send_fds.clone(),
+            rights_sent: sut.rights_sent,
+            sender_open_mask: sut.sender_open_mask,
+            segs: sut.segs.clone(),
+            into: sut.into.clone(),
+            recv_fds: sut.recv_fds.clone(),
+            recv_cloexec: sut.recv_cloexec.clone(),
+            sent_fifo: sut.sent_fifo.clone(),
+            total_minted: sut.total_minted,
+            closed_fds: sut.closed_fds,
+        }
+    }
+
+    fn restore(mut sut: Self, move snap: ConcreteSnap) {
+        sut.layout = snap.layout
+        sut.phase = snap.phase
+        sut.frames_started = snap.frames_started
+        sut.send_bytes = snap.send_bytes
+        sut.send_fds = snap.send_fds
+        sut.rights_sent = snap.rights_sent
+        sut.sender_open_mask = snap.sender_open_mask
+        sut.segs = snap.segs
+        sut.into = snap.into
+        sut.recv_fds = snap.recv_fds
+        sut.recv_cloexec = snap.recv_cloexec
+        sut.sent_fifo = snap.sent_fifo
+        sut.total_minted = snap.total_minted
+        sut.closed_fds = snap.closed_fds
+        sut.last_out = .None
+    }
+}
+
+impl verify.Sut<RightsState, RightsAct> for ConcreteRightsSut {
+    fn reset(mut sut: Self) {
+        sut = ConcreteRightsSut.fresh(sut.layout)
+    }
+
+    fn observe(sut: Self) -> RightsState {
+        let seg0_b: u8 = if sut.segs.len() >= 1u64 { sut.segs[0].data.len().to_u8() } else { 0u8 }
+        let seg0_f: u8 = if sut.segs.len() >= 1u64 { seg_fds_pack(sut.layout, sut.segs[0]) } else { 0u8 }
+        let seg1_b: u8 = if sut.segs.len() >= 2u64 { sut.segs[1].data.len().to_u8() } else { 0u8 }
+        let seg1_f: u8 = if sut.segs.len() >= 2u64 { seg_fds_pack(sut.layout, sut.segs[1]) } else { 0u8 }
+        let in_k: u8 = (if sut.segs.len() >= 1u64 { sut.segs[0].fd_count } else { 0u8 })
+            + (if sut.segs.len() >= 2u64 { sut.segs[1].fd_count } else { 0u8 })
+        let uncloexec: u8 = 0u8
+        for flag in sut.recv_cloexec {
+            if !flag { uncloexec += 1u8 }
+        }
+        let recv_pack: u8 = pack_from_i32_vec(sut.recv_fds.view_of())
+        let sent_pack: u8 = pack_from_i32_vec(sut.sent_fifo.view_of())
+        RightsState {
+            phase: sut.phase,
+            frames_started: sut.frames_started,
+            send_rem_bytes: sut.send_bytes.len().to_u8(),
+            send_fds_pack: pack_from_i32_vec(sut.send_fds.view_of()),
+            rights_sent: sut.rights_sent,
+            sender_open_mask: sut.sender_open_mask,
+            seg0_bytes: seg0_b,
+            seg0_fds: seg0_f,
+            seg1_bytes: seg1_b,
+            seg1_fds: seg1_f,
+            recv_bytes: sut.into.len().to_u8(),
+            recv_fds_pack: recv_pack,
+            sent_fifo_pack: sent_pack,
+            total_minted: sut.total_minted,
+            in_kernel: in_k,
+            recv_owned: sut.recv_fds.len().to_u8(),
+            closed_fds: sut.closed_fds,
+            leaked_fds: 0u8,
+            double_closed: 0u8,
+            uncloexec_fds: uncloexec,
+            duplicated_rights: false,
+            partial_unrolled: false,
+            ctrunc_as_eof: false,
+            silent_drop_zero: false,
+            fifo_broken: !pack_is_prefix(recv_pack, sent_pack),
+        }
+    }
+
+    fn apply(mut sut: Self, a: RightsAct) fails { verify.Refused } {
+        match a {
+            .BeginFrame2 => {
+                if !(sut.phase is .Open) || sut.frames_started != 0u8 || sut.send_bytes.len() != 0u64 {
+                    fail verify.Refused {}
+                }
+                sut.frames_started = 1u8
+                sut.send_bytes = [0xA1u8, 0xA2u8]
+                sut.send_fds = [1i32, 2i32]
+                sut.rights_sent = false
+                sut.last_out = .OkUnit
+            },
+            .BeginFrame3 => {
+                if !(sut.phase is .Open) || sut.frames_started != 0u8 || sut.send_bytes.len() != 0u64 {
+                    fail verify.Refused {}
+                }
+                sut.frames_started = 2u8
+                sut.send_bytes = [0xC1u8, 0xC2u8]
+                sut.send_fds = [1i32, 2i32, 3i32]
+                sut.rights_sent = false
+                sut.last_out = .OkUnit
+            },
+            .BeginFrame1 => {
+                if !(sut.phase is .Open) || sut.frames_started != 1u8 || sut.send_bytes.len() != 0u64 {
+                    fail verify.Refused {}
+                }
+                sut.frames_started = 2u8
+                sut.send_bytes = [0xB1u8, 0xB2u8]
+                sut.send_fds = [3i32]
+                sut.rights_sent = false
+                sut.last_out = .OkUnit
+            },
+            .SendFull => {
+                if !(sut.phase is .Open) || sut.send_bytes.len() == 0u64 || sut.segs.len() >= 2u64 {
+                    fail verify.Refused {}
+                }
+                let n_bytes: u8 = sut.send_bytes.len().to_u8()
+                let wire: Vec<u8> = if !sut.rights_sent && sut.send_fds.len() > 0u64 {
+                    encode_cmsg_rights(sut.layout, sut.send_fds.view_of())
+                } else {
+                    []
+                }
+                let fd_cnt: u8 = if !sut.rights_sent { sut.send_fds.len().to_u8() } else { 0u8 }
+                if fd_cnt > 0u8 {
+                    for f in sut.send_fds { sut.sent_fifo.push(f) }
+                }
+                sut.segs.push(WireSegment { data: sut.send_bytes.clone(), cmsg_wire: wire, fd_count: fd_cnt })
+                sut.send_bytes = []
+                sut.send_fds = []
+                sut.rights_sent = false
+                sut.total_minted += fd_cnt
+                sut.last_out = .OkBytes { n: n_bytes }
+            },
+            .SendShort => {
+                if !(sut.phase is .Open) || sut.send_bytes.len() != 2u64 || sut.segs.len() >= 2u64 {
+                    fail verify.Refused {}
+                }
+                let head: Vec<u8> = [sut.send_bytes[0]]
+                let tail: Vec<u8> = [sut.send_bytes[1]]
+                let wire: Vec<u8> = if !sut.rights_sent && sut.send_fds.len() > 0u64 {
+                    encode_cmsg_rights(sut.layout, sut.send_fds.view_of())
+                } else {
+                    []
+                }
+                let fd_cnt: u8 = if !sut.rights_sent { sut.send_fds.len().to_u8() } else { 0u8 }
+                if fd_cnt > 0u8 {
+                    for f in sut.send_fds { sut.sent_fifo.push(f) }
+                }
+                sut.segs.push(WireSegment { data: head, cmsg_wire: wire, fd_count: fd_cnt })
+                sut.send_bytes = tail
+                sut.rights_sent = true
+                sut.total_minted += fd_cnt
+                sut.last_out = .OkBytes { n: 1u8 }
+            },
+            .SendWouldBlock => {
+                if !(sut.phase is .Open) || sut.send_bytes.len() == 0u64 || sut.segs.len() < 2u64 {
+                    fail verify.Refused {}
+                }
+                sut.last_out = .ErrWouldBlock
+            },
+            .SendEintr => {
+                if !(sut.phase is .Open) || sut.send_bytes.len() == 0u64 {
+                    fail verify.Refused {}
+                }
+                sut.last_out = .ErrEintrRetry
+            },
+            .SendZeroBytesWithFds => {
+                if !(sut.phase is .Open) { fail verify.Refused {} }
+                sut.last_out = .ErrInval
+            },
+            .SenderClose => {
+                if !(sut.phase is .Open) || sut.send_bytes.len() != 0u64 { fail verify.Refused {} }
+                sut.phase = .HalfClosed
+                sut.last_out = .OkUnit
+            },
+            .Recv { max_bytes, max_fds } => {
+                if !(sut.phase is .Open | .HalfClosed) { fail verify.Refused {} }
+                if max_bytes == 0u8 {
+                    sut.last_out = .ErrInval
+                    return
+                }
+                if sut.segs.len() == 0u64 {
+                    if sut.phase is .Open {
+                        sut.last_out = .ErrWouldBlock
+                    } else {
+                        sut.phase = .PeerEof
+                        sut.last_out = .Eof
+                    }
+                    return
+                }
+                // Kernel pulls from segs[0] only (ancillary barrier).
+                let seg0_len: u64 = sut.segs[0].data.len()
+                let take: u64 = std.num.min<u64>(max_bytes.to_u64(), seg0_len)
+                let taken_bytes: Vec<u8> = [sut.segs[0].data[i] for i in 0u64..take]
+                let queued_wire: Vec<u8> = std.mem.take(mut sut.segs[0].cmsg_wire)
+                let queued_fd_cnt: u8 = sut.segs[0].fd_count
+                sut.segs[0].fd_count = 0u8
+                if take == seg0_len {
+                    let next_segs: Vec<WireSegment> = if sut.segs.len() > 1u64 { [sut.segs[1].clone()] } else { [] }
+                    sut.segs = next_segs
+                } else {
+                    let rem_data: Vec<u8> = [sut.segs[0].data[i] for i in take..seg0_len]
+                    sut.segs[0].data = rem_data
+                }
+
+                // Kernel delivers into caller's sized cmsg buffer (with real wire encoding!).
+                let ctrl_cap_fds: u64 = if max_fds == 0u8 { 1u64 } else { max_fds.to_u64() }
+                let ctrl_len: u64 = wire_cmsg_space(sut.layout, ctrl_cap_fds * 4u64)
+                let cmsg_buf: Vec<u8> = Vec.filled<u8>(ctrl_len, 0u8)
+                let out_controllen: u64 = 0u64
+                let ctrunc: bool = false
+                if queued_fd_cnt > 0u8 {
+                    let queued_scan: ScanResult = scan_cmsg_rights(sut.layout, queued_wire.view_of(), queued_wire.len(), 8u64)
+                    let max_fit: u64 = (ctrl_len - wire_hdr_len(sut.layout)) / 4u64
+                    let deliver_n: u64 = std.num.min<u64>(queued_scan.fds.len(), max_fit)
+                    if deliver_n < queued_scan.fds.len() {
+                        ctrunc = true
+                        sut.closed_fds += (queued_scan.fds.len() - deliver_n).to_u8()
+                    }
+                    if deliver_n > 0u64 {
+                        let sub: Vec<i32> = [queued_scan.fds[i] for i in 0u64..deliver_n]
+                        let encoded: Vec<u8> = encode_cmsg_rights(sut.layout, sub.view_of())
+                        for i in 0u64..encoded.len() { cmsg_buf[i] = encoded[i] }
+                        out_controllen = encoded.len()
+                    }
+                }
+
+                // Receiver scans cmsg_buf exactly as std/os/unix.blood does.
+                let scan: ScanResult = scan_cmsg_rights(sut.layout, cmsg_buf.view_of(), out_controllen, 256u64)
+                let excess: bool = scan.overflowed || scan.fds.len() > max_fds.to_u64()
+                if ctrunc || excess || scan.malformed {
+                    sut.closed_fds += scan.fds.len().to_u8()
+                    sut.phase = .DesyncedFatal
+                    sut.last_out = .ErrMsgSize
+                    return
+                }
+                for b in taken_bytes { sut.into.push(b) }
+                for f in scan.fds {
+                    sut.recv_fds.push(f)
+                    sut.recv_cloexec.push(true)
+                }
+                sut.last_out = .OkBytes { n: take.to_u8() }
+            },
+            .RecvEintr => {
+                if !(sut.phase is .Open | .HalfClosed) || sut.segs.len() == 0u64 { fail verify.Refused {} }
+                sut.last_out = .ErrEintrRetry
+            },
+            .RecvZeroByteCtrunc => {
+                if !(sut.phase is .Open | .HalfClosed) || sut.segs.len() == 0u64 || sut.segs[0].fd_count == 0u8 {
+                    fail verify.Refused {}
+                }
+                let qcnt: u8 = sut.segs[0].fd_count
+                sut.segs[0].cmsg_wire = []
+                sut.segs[0].fd_count = 0u8
+                // Kernel truncated + receiver closed delivered FD -> all qcnt FDs closed.
+                sut.closed_fds += qcnt
+                sut.phase = .DesyncedFatal
+                sut.last_out = .ErrMsgSize
+            },
+            .CloseAndDrain => {
+                if !(sut.phase is .PeerEof | .DesyncedFatal) { fail verify.Refused {} }
+                let rem_k: u8 = 0u8
+                for seg in sut.segs { rem_k += seg.fd_count }
+                sut.closed_fds += sut.recv_fds.len().to_u8() + rem_k
+                sut.recv_fds = []
+                sut.recv_cloexec = []
+                sut.segs = []
+                sut.send_bytes = []
+                sut.send_fds = []
+                sut.rights_sent = false
+                sut.phase = .Closed
+                sut.last_out = .OkUnit
+            },
+            .Idle => {
+                if !(sut.phase is .Closed) { fail verify.Refused {} }
+                sut.last_out = .OkUnit
+            },
+        }
+    }
+}
+
+// ============================================================================
+// Tests for Model 1 (Safety, Liveness, Refinement, Statechart)
+// ============================================================================
+
+test "Unix SCM_RIGHTS protocol: exhaustive safety, temporal liveness, wire-SUT refinement (Linux & Darwin), and statechart proof" {
+    for layout in [WireLayout.Linux, WireLayout.Darwin] {
+        let model = RightsModel { layout, bug: .None }
+        let sp = verify.spec<RightsModel, RightsState, RightsAct>(model)
+        let explored = sp.try_explore(.{ name: "unix_rights", deadlock: true })
+        assert match explored.verdict {
+            .Proved { stats: .Graph { states, edges, depth, .. } } => states >= 40u64 && edges >= 120u64 && depth >= 4u32,
+            _ => false,
+        }
+
+        // Verify temporal liveness under weak fairness (queue drains & FDs drain cleanly).
+        let live = sp.try_liveness(explored.space, .{ name: "unix_rights_live" })
+        assert live is .Proved { .. }
+
+        // Verify exhaustive refinement + per-step API outputs against real wire-encoded cmsghdr SUT.
+        let sut = ConcreteRightsSut.fresh(layout)
+        let refined = sp.try_refine_out(
+            explored.space,
+            mut sut,
+            .{ name: "unix_rights_sut" },
+            { st: RightsState => st },
+            { pre: RightsState, act: RightsAct, code: ConcreteRightsSut =>
+                match step_rights_with_out(model, pre, act) {
+                    .Some((_, want_out)) => code.last_out == want_out,
+                    .None => false,
+                }
+            },
+        )
+        refined.assert_proved()
+        assert match refined {
+            .Proved { stats: .Graph { states, edges, .. } } => states >= explored.space.states_len() && edges >= explored.space.generated_edges(),
+            _ => false,
+        }
+
+        // Verify statechart phase reachability and unreachable CorruptLeaked sentinel.
+        let chart: str = verify.Spec.render_statechart(model, "unix_rights", explored)
+        assert chart.contains("%% verdict: PROVED unix_rights")
+        assert chart.contains("[*] --> Open\n")
+        assert chart.contains("Open --> HalfClosed : sender_close\n")
+        assert chart.contains("HalfClosed --> PeerEof :")
+        assert chart.contains("DesyncedFatal --> Closed : close_and_drain\n")
+        assert chart.contains("PeerEof --> Closed : close_and_drain\n")
+        assert chart.contains("%% unreachable: CorruptLeaked\n")
+    }
+}
+
+// ============================================================================
+// Model 2: `cmsghdr` Codec Property & Differential Fuzzing
+// ============================================================================
+
+/// Structured fuzz input for differential `cmsghdr` scanning.
+@derive(Show)
+pub struct CmsgFuzzCase {
+    pub is_linux: bool,
+    pub buf: Vec<u8>,
+    pub controllen: u64,
+    pub cap: u64,
+}
+
+priv fn append_raw_cmsg(mut out: Vec<u8>, layout: WireLayout, clen: u64, level: i32, ctype: i32, payload: [u8], pad_to_space: bool) {
+    let hdr_len: u64 = wire_hdr_len(layout)
+    let start: u64 = out.len()
+    let body_end: u64 = hdr_len + payload.len()
+    let total: u64 = if pad_to_space { wire_align(layout, body_end) } else { body_end }
+    for _ in 0u64..total { out.push(0u8) }
+    match layout {
+        .Linux => {
+            put_u64_le(mut out, start, clen)
+            put_u32_le(mut out, start + 8u64, level.to_u32())
+            put_u32_le(mut out, start + 12u64, ctype.to_u32())
+        },
+        .Darwin => {
+            put_u32_le(mut out, start, clen.to_u32())
+            put_u32_le(mut out, start + 4u64, level.to_u32())
+            put_u32_le(mut out, start + 8u64, ctype.to_u32())
+        },
+    }
+    for i in 0u64..payload.len() {
+        out[start + hdr_len + i] = payload[i]
+    }
+}
+
+priv fn gen_cmsg_fuzz_case(mut t: std.Tape) -> CmsgFuzzCase {
+    let is_linux: bool = t.bool()
+    let layout: WireLayout = if is_linux { .Linux } else { .Darwin }
+    let sol: i32 = wire_sol_socket(layout)
+    let hdr_len: u64 = wire_hdr_len(layout)
+    let mode: u64 = t.pick(4u64)
+    let buf: Vec<u8> = []
+    if mode == 0u64 {
+        // Completely arbitrary bytes.
+        let n: u64 = t.pick(80u64)
+        for _ in 0u64..n { buf.push(t.pick(256u64).to_u8()) }
+    } else {
+        // Structured multi-header buffer (interleaved non-rights, multiple rights, optional corruption).
+        let n_hdrs: u64 = 1u64 + t.pick(4u64)
+        for h in 0u64..n_hdrs {
+            let is_rights: bool = t.bool()
+            let level: i32 = if is_rights { sol } else { if t.bool() { sol } else { 0i32 } }
+            let ctype: i32 = if is_rights { WIRE_SCM_RIGHTS } else { 2i32 + t.pick(4u64).to_i32() }
+            let pay_len: u64 = if is_rights && t.pick(5u64) != 0u64 {
+                t.pick(6u64) * 4u64
+            } else {
+                t.pick(17u64)
+            }
+            let payload: Vec<u8> = []
+            if is_rights && (pay_len % 4u64) == 0u64 {
+                let n_fds: u64 = pay_len / 4u64
+                for _ in 0u64..n_fds {
+                    let fd: i32 = if t.pick(8u64) == 0u64 { -1i32 - t.pick(4u64).to_i32() } else { t.pick(1024u64).to_i32() }
+                    let u: u32 = fd.to_u32()
+                    payload.push((u & 0xffu32).to_u8())
+                    payload.push(((u >> 8u32) & 0xffu32).to_u8())
+                    payload.push(((u >> 16u32) & 0xffu32).to_u8())
+                    payload.push(((u >> 24u32) & 0xffu32).to_u8())
+                }
+            } else {
+                for _ in 0u64..pay_len { payload.push(t.pick(256u64).to_u8()) }
+            }
+            let clen: u64 = if mode == 2u64 && t.pick(3u64) == 0u64 {
+                // Corrupt cmsg_len: 0, < hdr_len, slightly off, or huge.
+                match t.pick(4u64) {
+                    0u64 => 0u64,
+                    1u64 => hdr_len - 1u64,
+                    2u64 => hdr_len + pay_len + 3u64,
+                    _ => std.u64.MAX,
+                }
+            } else {
+                hdr_len + pay_len
+            }
+            let pad_last: bool = (h + 1u64 < n_hdrs) || t.bool()
+            append_raw_cmsg(mut buf, layout, clen, level, ctype, payload.view_of(), pad_last)
+        }
+        if mode == 3u64 {
+            // Append 1..5 trailing unaligned garbage bytes.
+            let extra: u64 = 1u64 + t.pick(5u64)
+            for _ in 0u64..extra { buf.push(0xAAu8) }
+        }
+    }
+    let controllen: u64 = match t.pick(5u64) {
+        0u64 => 0u64,
+        1u64 => buf.len() + 1u64 + t.pick(16u64),
+        2u64 => if buf.len() > 0u64 { t.pick(buf.len()) } else { 0u64 },
+        _ => buf.len(),
+    }
+    let cap: u64 = t.pick(10u64)
+    CmsgFuzzCase { is_linux, buf, controllen, cap }
+}
+
+test "cmsghdr codec round-trips 0..=253 FDs on both Linux and Darwin layouts (property + exhaustive boundary)" {
+    // Exhaustive 0..=253 check on both layouts.
+    for layout in [WireLayout.Linux, WireLayout.Darwin] {
+        for n in 0u64..=WIRE_MAX_RIGHTS {
+            let fds: Vec<i32> = [i.to_i32() + 3i32 for i in 0u64..n]
+            let wire: Vec<u8> = encode_cmsg_rights(layout, fds.view_of())
+            assert wire.len() == wire_cmsg_space(layout, n * 4u64)
+            assert wire.len() <= 1032u64
+            let scanned: ScanResult = scan_cmsg_rights(layout, wire.view_of(), wire.len(), 256u64)
+            assert !scanned.malformed && !scanned.overflowed && scanned.fds == fds
+            // Unpadded final `controllen == CMSG_LEN(n * 4)` must also round-trip cleanly.
+            let unpadded: ScanResult = scan_cmsg_rights(layout, wire.view_of(), wire_cmsg_len(layout, n * 4u64), 256u64)
+            assert !unpadded.malformed && !unpadded.overflowed && unpadded.fds == fds
+        }
+    }
+
+    // Tape-driven property check across arbitrary fd values & layouts.
+    verify.property(.{ name: "cmsg_roundtrip", seed: 796u64, trials: 200u64 }) { mut t =>
+        let layout: WireLayout = if t.bool() { .Linux } else { .Darwin }
+        let n: u64 = t.pick(WIRE_MAX_RIGHTS + 1u64)
+        let fds: Vec<i32> = [t.pick(65536u64).to_i32() for _ in 0u64..n]
+        let wire: Vec<u8> = encode_cmsg_rights(layout, fds.view_of())
+        let got: ScanResult = scan_cmsg_rights(layout, wire.view_of(), wire.len(), 256u64)
+        let ref_got: ScanResult = oracle_scan_cmsg_rights(layout, wire.view_of(), wire.len(), 256u64)
+        !got.malformed && !got.overflowed && got == ref_got && got.fds == fds
+    }
+}
+
+test "cmsghdr scanner matches independent RFC 3542 / cmsg(3) oracle across fuzzed, padded, multi-header, and malformed buffers" {
+    verify.compare<CmsgFuzzCase, ScanResult>(
+        .{ name: "cmsg_diff", seed: 79601u64, trials: 400u64, shrink_replays: 256u64 },
+        { mut t: std.Tape => gen_cmsg_fuzz_case(mut t) },
+        { c: CmsgFuzzCase =>
+            let layout: WireLayout = if c.is_linux { .Linux } else { .Darwin }
+            scan_cmsg_rights(layout, c.buf.view_of(), c.controllen, c.cap)
+        },
+        { c: CmsgFuzzCase =>
+            let layout: WireLayout = if c.is_linux { .Linux } else { .Darwin }
+            oracle_scan_cmsg_rights(layout, c.buf.view_of(), c.controllen, c.cap)
+        },
+    )
+}
+
+// ============================================================================
+// Model 3: Fault-Injected Streaming Simulation + Coverage (`simulate_with`)
+// ============================================================================
+
+priv fn run_stream_sim_trial(
+    mut t: std.Tape,
+    mut rt: verify.ReachTracker,
+    bug: RightsBug,
+) -> verify.Check {
+    let layout: WireLayout = if t.bool() { .Linux } else { .Darwin }
+    // Swarm mask over 6 optional fault/scenario knobs (0=short_write, 1=would_block, 2=eintr,
+    // 3=ctrunc, 4=zero_byte_ctrunc, 5=zero_budget_probe) + 4 frame patterns.
+    let faults: verify.SwarmMask = verify.swarm_fault_mask(mut t, 6u64)
+    let scen: verify.SwarmMask = verify.swarm_mask(mut t, 4u64)
+    let model = RightsModel { layout, bug }
+    let s: RightsState = rights_init_state()
+
+    // Drive up to 16 randomized steps guided by swarm masks.
+    let saw_adjacent: bool = false
+    for _step in 0u64..16u64 {
+        if s.phase is .Closed { break }
+
+        // Check invariants at every step via ReachTracker `always`.
+        let accounted: u8 = s.in_kernel + s.recv_owned + s.closed_fds + s.leaked_fds
+        let conserved: bool = accounted == s.total_minted && s.leaked_fds == 0u8 && s.double_closed == 0u8
+        let _ = rt.always("fd_conservation", conserved)
+        let _ = rt.always("borrow_only_sender", s.sender_open_mask == 7u8)
+        let _ = rt.always("rollback_on_recv_error", !s.partial_unrolled)
+        let _ = rt.always("cloexec_all_received", s.uncloexec_fds == 0u8)
+        let _ = rt.always("ctrunc_distinct_from_eof_and_eagain", !s.ctrunc_as_eof)
+        let _ = rt.always("fifo_fd_order", !s.fifo_broken && !s.duplicated_rights)
+        if s.silent_drop_zero {
+            return verify.Check.fail("budget", .Custom("silent_drop_zero_budget"), "max_fds == 0 silently dropped incoming rights")
+        }
+        if rt.failed() { return .Pass }
+
+        if s.seg0_bytes > 0u8 && s.seg1_bytes > 0u8 && pack_len(s.seg0_fds) > 0u8 && pack_len(s.seg1_fds) > 0u8 {
+            saw_adjacent = true
+        }
+
+        // Gather enabled actions filtered by swarm masks (always keeping progress unblocked).
+        let acts: Vec<RightsAct> = []
+        verify.Model.actions(model, s, mut acts)
+        if acts.len() == 0u64 {
+            return verify.Check.fail("state", .Deadlock, "unexpected deadlock in streaming simulation")
+        }
+        let burst_sender: bool = faults.enabled(1u64) && scen.enabled(3u64) && (s.phase is .Open) && queue_has_room(s) && (s.frames_started < 2u8 || s.send_rem_bytes > 0u8)
+        let filtered: Vec<RightsAct> = []
+        for a in acts {
+            let keep: bool = match a {
+                .SendShort => faults.enabled(0u64),
+                .SendWouldBlock => faults.enabled(1u64),
+                .SendEintr | .RecvEintr => !burst_sender && faults.enabled(2u64),
+                .SendZeroBytesWithFds => !burst_sender,
+                .SenderClose => !burst_sender,
+                .BeginFrame3 => !burst_sender && (scen.enabled(1u64) || faults.enabled(3u64)),
+                .RecvZeroByteCtrunc => !burst_sender && faults.enabled(4u64),
+                .Recv { max_fds: 0u8, .. } => !burst_sender && faults.enabled(5u64),
+                .Recv { .. } => !burst_sender,
+                .BeginFrame2 => scen.enabled(0u64) || burst_sender,
+                .BeginFrame1 => scen.enabled(2u64) || burst_sender,
+                _ => true,
+            }
+            if keep { filtered.push(a) }
+        }
+        let pool: Vec<RightsAct> = if filtered.len() > 0u64 { filtered } else { acts }
+        let chosen: RightsAct = pool[t.pick(pool.len())]
+        let .Some((next, out)) = step_rights_with_out(model, s, chosen) else {
+            return verify.Check.fail("step", .StepNone, "offered action returned None")
+        }
+
+        // Record Antithesis `sometimes` reachability sites for every critical protocol event.
+        if chosen is .SendShort && pack_len(s.send_fds_pack) > 0u8 {
+            let _ = rt.sometimes("short_write_with_rights", true)
+        }
+        if chosen is .SendWouldBlock && out is .ErrWouldBlock {
+            let _ = rt.sometimes("send_would_block_retry", true)
+        }
+        if chosen is .SendEintr {
+            let _ = rt.sometimes("send_eintr_retry", true)
+        }
+        if chosen is .RecvEintr {
+            let _ = rt.sometimes("recv_eintr_retry", true)
+        }
+        if chosen is .Recv { max_fds, .. } {
+            let inc: u8 = pack_len(s.seg0_fds)
+            let cap_f: u8 = kernel_cmsg_fd_cap(layout, max_fds)
+            if inc > cap_f && out is .ErrMsgSize {
+                let _ = rt.sometimes("msg_ctrunc_nonzero", true)
+            }
+            if layout is .Linux && max_fds == 1u8 && inc == 2u8 && out is .ErrMsgSize {
+                let _ = rt.sometimes("align_pad_extra_fd", true)
+            }
+            if max_fds == 0u8 && inc > 0u8 && out is .ErrMsgSize {
+                let _ = rt.sometimes("max_fds_zero_rejects_rights", true)
+            }
+            if out is .Eof {
+                let _ = rt.sometimes("clean_eof", true)
+            }
+        }
+        if chosen is .RecvZeroByteCtrunc && out is .ErrMsgSize {
+            let _ = rt.sometimes("msg_ctrunc_zero_bytes", true)
+        }
+        s = next
+    }
+    let _ = rt.sometimes("adjacent_frames_distinct_fds", saw_adjacent)
+    .Pass
+}
+
+priv fn predeclared_sim_tracker() -> verify.ReachTracker {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Always, "fd_conservation")
+    rt.expect(.Always, "borrow_only_sender")
+    rt.expect(.Always, "rollback_on_recv_error")
+    rt.expect(.Always, "cloexec_all_received")
+    rt.expect(.Always, "ctrunc_distinct_from_eof_and_eagain")
+    rt.expect(.Always, "fifo_fd_order")
+    rt.expect(.Sometimes, "short_write_with_rights")
+    rt.expect(.Sometimes, "send_would_block_retry")
+    rt.expect(.Sometimes, "send_eintr_retry")
+    rt.expect(.Sometimes, "recv_eintr_retry")
+    rt.expect(.Sometimes, "msg_ctrunc_nonzero")
+    rt.expect(.Sometimes, "msg_ctrunc_zero_bytes")
+    rt.expect(.Sometimes, "align_pad_extra_fd")
+    rt.expect(.Sometimes, "max_fds_zero_rejects_rights")
+    rt.expect(.Sometimes, "adjacent_frames_distinct_fds")
+    rt.expect(.Sometimes, "clean_eof")
+    rt
+}
+
+test "fault-injected SCM_RIGHTS simulation reaches every fault site without vacuous passes" {
+    let reach: verify.ReachTracker = predeclared_sim_tracker()
+    let verdict = verify.simulate_with(
+        "unix_rights_sim",
+        .{ seed: 79602u64, trials: 400u64, max_steps: 16u64, shrink_replays: 128u64 },
+        mut reach,
+        { mut t, mut rt => run_stream_sim_trial(mut t, mut rt, .None) },
+    )
+    verdict.assert_ok()
+    reach.assert_all()
+
+    // Confirm a faulty simulation produces a shrinkable, strictly replayable `bt1_` token.
+    let bad_reach: verify.ReachTracker = verify.ReachTracker.new()
+    let bad = verify.simulate_with(
+        "unix_rights_sim_mutant",
+        .{ seed: 79603u64, trials: 300u64, max_steps: 16u64, shrink_replays: 128u64 },
+        mut bad_reach,
+        { mut t, mut rt => run_stream_sim_trial(mut t, mut rt, .DuplicateRightsOnRetry) },
+    )
+    assert bad is .Violated { .. }
+    let .Some(tok) = bad.token() else { assert false; return }
+    let replay_rt: verify.ReachTracker = verify.ReachTracker.new()
+    let rp = verify.replay_simulate(tok, mut replay_rt) { mut t, mut rt =>
+        run_stream_sim_trial(mut t, mut rt, .DuplicateRightsOnRetry)
+    }
+    assert rp is .Ok(.Fail { .. })
+}
+
+// ============================================================================
+// Model 4: Fail-First Mutation Gate (`verify.assert_all_break` / `verify.breaks`)
+// ============================================================================
+
+priv fn explore_mutant(layout: WireLayout, bug: RightsBug) -> verify.Proof<RightsAct> {
+    verify.spec<RightsModel, RightsState, RightsAct>(RightsModel { layout, bug })
+        .try_explore(.{ name: "unix_rights", deadlock: true })
+        .verdict
+}
+
+test "fail-first mutation gate catches every planted SCM_RIGHTS bug with its pinned FailureId" {
+    verify.assert_all_break([
+        verify.breaks(
+            "duplicate_rights_on_short_write_retry",
+            explore_mutant(.Linux, .DuplicateRightsOnRetry),
+            op: .Some("rights"),
+            kind: .Some(.Custom("duplicated_rights")),
+        ),
+        verify.breaks(
+            "leak_on_msg_ctrunc_linux",
+            explore_mutant(.Linux, .LeakOnCtrunc),
+            op: .Some("fd"),
+            kind: .Some(.Custom("leak")),
+        ),
+        verify.breaks(
+            "leak_on_msg_ctrunc_darwin",
+            explore_mutant(.Darwin, .LeakOnCtrunc),
+            op: .Some("fd"),
+            kind: .Some(.Custom("leak")),
+        ),
+        verify.breaks(
+            "leak_on_align_pad_extra_fd_linux",
+            explore_mutant(.Linux, .LeakOnAlignPadExtra),
+            op: .Some("fd"),
+            kind: .Some(.Custom("leak")),
+        ),
+        verify.breaks(
+            "silent_drop_on_max_fds_zero",
+            explore_mutant(.Linux, .SilentDropZeroBudget),
+            op: .Some("budget"),
+            kind: .Some(.Custom("silent_drop_zero_budget")),
+        ),
+        verify.breaks(
+            "partial_append_without_rollback",
+            explore_mutant(.Linux, .PartialAppendNoRollback),
+            op: .Some("recv"),
+            kind: .Some(.Custom("partial_unrolled_err")),
+        ),
+        verify.breaks(
+            "ctrunc_reported_as_eof",
+            explore_mutant(.Linux, .CtruncReportedAsEof),
+            op: .Some("recv"),
+            kind: .Some(.Custom("ctrunc_as_eof")),
+        ),
+        verify.breaks(
+            "missing_cloexec_on_received_fd",
+            explore_mutant(.Linux, .MissingCloexec),
+            op: .Some("fd"),
+            kind: .Some(.Custom("missing_cloexec")),
+        ),
+        verify.breaks(
+            "consume_sender_borrowed_fd_on_send",
+            explore_mutant(.Linux, .ConsumeSenderFdOnSend),
+            op: .Some("fd"),
+            kind: .Some(.Custom("sender_consumed")),
+        ),
+    ])
+}

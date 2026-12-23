@@ -106,6 +106,98 @@ pub fn std.os.sys_abi_tests.push_unix_socket_rows(mut s: str) {
     }
 }
 
+/// Appends the POSIX Unix-domain `SCM_RIGHTS` constants, `msghdr`/`iovec`/`cmsghdr` struct
+/// layouts, control-buffer alignment/capacity, and `CMSG_LEN`/`CMSG_SPACE` formula checks from
+/// `std/os/unix.blood`.
+pub fn std.os.sys_abi_tests.push_unix_rights_rows(mut s: str) {
+    let is_linux: bool = std.os.linux()
+    std.os.sys_abi_tests.row(mut s, "SCM_RIGHTS", UNIX_SCM_RIGHTS.to_i64())
+    std.os.sys_abi_tests.row(mut s, "MSG_CTRUNC", UNIX_MSG_CTRUNC.to_i64())
+    if is_linux {
+        std.os.sys_abi_tests.row(mut s, "MSG_CMSG_CLOEXEC", UNIX_MSG_CMSG_CLOEXEC.to_i64())
+        s.push("#ifdef SCM_MAX_FD\n")
+        std.os.sys_abi_tests.row_u64(mut s, "SCM_MAX_FD", std.os.UNIX_MAX_RIGHTS)
+        s.push("#endif\n")
+    } else {
+        s.push("_Static_assert(${UNIX_MSG_CMSG_CLOEXEC} == 0, \"UNIX_MSG_CMSG_CLOEXEC must stay 0 on Darwin\");\n")
+    }
+
+    // UnixIov1 against struct iovec
+    std.os.sys_abi_tests.row_size(mut s, "struct iovec", std.mem.size_of<UnixIov1>())
+    std.os.sys_abi_tests.row_align(mut s, "struct iovec", std.mem.align_of<UnixIov1>())
+    std.os.sys_abi_tests.row_off(mut s, "struct iovec", "iov_base", 0u64)
+    std.os.sys_abi_tests.row_off(mut s, "struct iovec", "iov_len", std.mem.size_of<u64>())
+
+    // UnixMsgHdrLinux (Linux) / UnixMsgHdrDarwin (macOS) against struct msghdr
+    let s64: u64 = std.mem.size_of<u64>()
+    let s32: u64 = std.mem.size_of<u32>()
+    if is_linux {
+        std.os.sys_abi_tests.row_size(mut s, "struct msghdr", std.mem.size_of<UnixMsgHdrLinux>())
+        std.os.sys_abi_tests.row_align(mut s, "struct msghdr", std.mem.align_of<UnixMsgHdrLinux>())
+        let off_namelen: u64 = s64
+        let off_iov: u64 = off_namelen + s32 + s32
+        let off_iovlen: u64 = off_iov + s64
+        let off_control: u64 = off_iovlen + s64
+        let off_controllen: u64 = off_control + s64
+        let off_flags: u64 = off_controllen + s64
+        std.os.sys_abi_tests.row_off(mut s, "struct msghdr", "msg_name", 0u64)
+        std.os.sys_abi_tests.row_off(mut s, "struct msghdr", "msg_namelen", off_namelen)
+        std.os.sys_abi_tests.row_off(mut s, "struct msghdr", "msg_iov", off_iov)
+        std.os.sys_abi_tests.row_off(mut s, "struct msghdr", "msg_iovlen", off_iovlen)
+        std.os.sys_abi_tests.row_off(mut s, "struct msghdr", "msg_control", off_control)
+        std.os.sys_abi_tests.row_off(mut s, "struct msghdr", "msg_controllen", off_controllen)
+        std.os.sys_abi_tests.row_off(mut s, "struct msghdr", "msg_flags", off_flags)
+    } else {
+        std.os.sys_abi_tests.row_size(mut s, "struct msghdr", std.mem.size_of<UnixMsgHdrDarwin>())
+        std.os.sys_abi_tests.row_align(mut s, "struct msghdr", std.mem.align_of<UnixMsgHdrDarwin>())
+        let off_namelen: u64 = s64
+        let off_iov: u64 = off_namelen + s32 + s32
+        let off_iovlen: u64 = off_iov + s64
+        let off_control: u64 = off_iovlen + s32 + s32
+        let off_controllen: u64 = off_control + s64
+        let off_flags: u64 = off_controllen + s32
+        std.os.sys_abi_tests.row_off(mut s, "struct msghdr", "msg_name", 0u64)
+        std.os.sys_abi_tests.row_off(mut s, "struct msghdr", "msg_namelen", off_namelen)
+        std.os.sys_abi_tests.row_off(mut s, "struct msghdr", "msg_iov", off_iov)
+        std.os.sys_abi_tests.row_off(mut s, "struct msghdr", "msg_iovlen", off_iovlen)
+        std.os.sys_abi_tests.row_off(mut s, "struct msghdr", "msg_control", off_control)
+        std.os.sys_abi_tests.row_off(mut s, "struct msghdr", "msg_controllen", off_controllen)
+        std.os.sys_abi_tests.row_off(mut s, "struct msghdr", "msg_flags", off_flags)
+    }
+
+    // struct cmsghdr layout and UnixCmsgBuf alignment/size guarantees
+    let hdr_len: u64 = unix_cmsg_hdr_len(is_linux)
+    std.os.sys_abi_tests.row_size(mut s, "struct cmsghdr", hdr_len)
+    if is_linux {
+        std.os.sys_abi_tests.row_off(mut s, "struct cmsghdr", "cmsg_len", 0u64)
+        std.os.sys_abi_tests.row_off(mut s, "struct cmsghdr", "cmsg_level", 8u64)
+        std.os.sys_abi_tests.row_off(mut s, "struct cmsghdr", "cmsg_type", 12u64)
+    } else {
+        std.os.sys_abi_tests.row_off(mut s, "struct cmsghdr", "cmsg_len", 0u64)
+        std.os.sys_abi_tests.row_off(mut s, "struct cmsghdr", "cmsg_level", 4u64)
+        std.os.sys_abi_tests.row_off(mut s, "struct cmsghdr", "cmsg_type", 8u64)
+    }
+    let cmsg_buf_align: u64 = std.mem.align_of<UnixCmsgBuf>()
+    let cmsg_buf_size: u64 = std.mem.size_of<UnixCmsgBuf>()
+    s.push("_Static_assert(${cmsg_buf_align}ULL >= _Alignof(struct cmsghdr), \"drift: UnixCmsgBuf align\");\n")
+    s.push("_Static_assert(${cmsg_buf_size}ULL >= CMSG_SPACE(${std.os.UNIX_MAX_RIGHTS}ULL * sizeof(int)), \"drift: UnixCmsgBuf size\");\n")
+    s.push("_Static_assert(sizeof(int) == 4ULL, \"drift: sizeof(int) for SCM_RIGHTS\");\n")
+
+    // CMSG_LEN / CMSG_SPACE formulas for 0, 1, 2, 3, and UNIX_MAX_RIGHTS descriptors
+    let fd_counts: [u64; 5] = [0u64, 1u64, 2u64, 3u64, std.os.UNIX_MAX_RIGHTS]
+    for i in 0u64..fd_counts.len() {
+        let n: u64 = fd_counts[i]
+        let payload: u64 = n * 4u64
+        let blood_len: u64 = hdr_len + payload
+        let blood_space: u64 = unix_cmsg_space(is_linux, payload)
+        let blood_align_hdr: u64 = unix_cmsg_align(is_linux, hdr_len)
+        let blood_align_payload: u64 = unix_cmsg_align(is_linux, payload)
+        s.push("_Static_assert((unsigned long long)CMSG_LEN(${n}ULL * sizeof(int)) == ${blood_len}ULL, \"drift: CMSG_LEN(${n} fds)\");\n")
+        s.push("_Static_assert((unsigned long long)CMSG_SPACE(${n}ULL * sizeof(int)) == ${blood_space}ULL, \"drift: CMSG_SPACE(${n} fds)\");\n")
+        s.push("_Static_assert((unsigned long long)CMSG_SPACE(${n}ULL * sizeof(int)) == ${blood_align_hdr + blood_align_payload}ULL, \"drift: unix_cmsg_align(${n} fds)\");\n")
+    }
+}
+
 /// Appends the scatter-gather ABI rows: `struct iovec` size/offsets against [[NetIov2]] on both
 /// POSIX targets, and Linux `struct msghdr` size/offsets against [[NetMsgHdr2]].
 pub fn std.os.sys_abi_tests.push_sendmsg_rows(mut s: str) {
@@ -712,6 +804,7 @@ priv fn posix_abi_probe_source() -> str {
     std.os.sys_abi_tests.row(mut s, "FIONREAD", std.os.FIONREAD.to_i64()); std.os.sys_abi_tests.row(mut s, "POLLIN", std.os.POLLIN.to_i64()); std.os.sys_abi_tests.row(mut s, "POLLOUT", std.os.POLLOUT.to_i64())
     std.os.sys_abi_tests.row(mut s, "POLLERR", std.os.POLLERR.to_i64()); std.os.sys_abi_tests.row(mut s, "POLLHUP", std.os.POLLHUP.to_i64()); std.os.sys_abi_tests.row(mut s, "POLLNVAL", std.rt.TH_POLLNVAL.to_i64())
     std.os.sys_abi_tests.push_unix_socket_rows(mut s)
+    std.os.sys_abi_tests.push_unix_rights_rows(mut s)
     std.os.sys_abi_tests.push_sendmsg_rows(mut s)
 
     // Every live std.os.E* constant via ERRNO_ROWS (catches any wrong os_errno index directly).
@@ -1222,4 +1315,44 @@ test "Darwin monotonic_ns advances monotonically with sub-microsecond resolution
         prev = now
     }
     assert saw_sub_us
+}
+
+namespace std.os;
+
+test "SCM_RIGHTS msghdr, iovec, cmsg buffer, and alignment formulas match both Linux and Darwin 64-bit ABIs" {
+    assert std.os.UNIX_MAX_RIGHTS == 253u64
+    assert UNIX_SCM_RIGHTS == 1i32
+    assert std.mem.size_of<UnixIov1>() == 16u64 && std.mem.align_of<UnixIov1>() == 8u64
+    assert std.mem.size_of<UnixMsgHdrLinux>() == 56u64 && std.mem.align_of<UnixMsgHdrLinux>() == 8u64
+    assert std.mem.size_of<UnixMsgHdrDarwin>() == 48u64 && std.mem.align_of<UnixMsgHdrDarwin>() == 8u64
+    assert std.mem.size_of<UnixCmsgBuf>() == 1032u64 && std.mem.align_of<UnixCmsgBuf>() == 8u64
+
+    // Linux 64-bit: 16-byte cmsghdr, 8-byte CMSG_ALIGN
+    assert unix_cmsg_hdr_len(true) == 16u64
+    assert unix_cmsg_align(true, 0u64) == 0u64
+    assert unix_cmsg_align(true, 4u64) == 8u64
+    assert unix_cmsg_align(true, 8u64) == 8u64
+    assert unix_cmsg_align(true, 12u64) == 16u64
+    assert unix_cmsg_align(true, 1012u64) == 1016u64
+    assert unix_cmsg_space(true, 0u64) == 16u64
+    assert unix_cmsg_space(true, 4u64) == 24u64
+    assert unix_cmsg_space(true, 8u64) == 24u64
+    assert unix_cmsg_space(true, 12u64) == 32u64
+    assert unix_cmsg_space(true, std.os.UNIX_MAX_RIGHTS * 4u64) == 1032u64
+    assert std.mem.size_of<UnixCmsgBuf>() >= unix_cmsg_space(true, std.os.UNIX_MAX_RIGHTS * 4u64)
+
+    // Darwin 64-bit: 12-byte cmsghdr, 4-byte __DARWIN_ALIGN32
+    assert unix_cmsg_hdr_len(false) == 12u64
+    assert unix_cmsg_align(false, 0u64) == 0u64
+    assert unix_cmsg_align(false, 1u64) == 4u64
+    assert unix_cmsg_align(false, 4u64) == 4u64
+    assert unix_cmsg_align(false, 8u64) == 8u64
+    assert unix_cmsg_align(false, 12u64) == 12u64
+    assert unix_cmsg_align(false, 1012u64) == 1012u64
+    assert unix_cmsg_space(false, 0u64) == 12u64
+    assert unix_cmsg_space(false, 4u64) == 16u64
+    assert unix_cmsg_space(false, 8u64) == 20u64
+    assert unix_cmsg_space(false, 12u64) == 24u64
+    assert unix_cmsg_space(false, std.os.UNIX_MAX_RIGHTS * 4u64) == 1024u64
+    assert std.mem.size_of<UnixCmsgBuf>() >= unix_cmsg_space(false, std.os.UNIX_MAX_RIGHTS * 4u64)
 }

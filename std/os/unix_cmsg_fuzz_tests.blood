@@ -1,0 +1,11 @@
+/// Runner-tape `(seed: u64, mut t: std.Tape)` fuzzing of `std.os`'s private `SCM_RIGHTS`
+/// `cmsghdr` wire codec (`unix_encode_rights` / `unix_scan_rights`) on both Linux (8-byte) and
+/// Darwin (4-byte) layouts. Kept in its own pure test file so `std/os/unix_tests.blood` can run
+/// 100% natively under `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --guard`, while this file
+/// supports VM runner-tape shrinking and `blood test --seeds 0:16`.
+namespace std.os;
+
+test "unix_encode_rights and unix_scan_rights match independent oracle on runner tape" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    assert run_unix_cmsg_fuzz_case(mut t)
+}

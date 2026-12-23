@@ -1,20 +1,32 @@
-/// Unix-domain stream sockets and POSIX process credentials for macOS and Linux:
-/// `std.os.unix_listen`, `std.os.unix_listen_with_mode`, `std.os.unix_connect`,
-/// `std.os.unix_connect_nonblocking`, `std.os.unix_accept`, `std.os.unix_pair`,
-/// `std.os.unix_pair_nonblocking`, `std.os.unix_peer`, `std.os.current_euid` and
-/// `std.os.current_egid`. Every socket call uses the existing linear [[std.os.Fd]] ownership: a
-/// failed call closes the descriptors it opened, and the caller closes each returned descriptor and
-/// unlinks a listener's pathname explicitly. `unix_listen` and `unix_listen_with_mode` never unlink
-/// an existing path. On Windows and Wasm, socket calls fail `ENOSYS` and
-/// `current_euid`/`current_egid` return `None`.
+/// Unix-domain stream sockets, POSIX process credentials, and `SCM_RIGHTS` descriptor transfer
+/// for macOS and Linux: `std.os.unix_listen`, `std.os.unix_listen_with_mode`,
+/// `std.os.unix_connect`, `std.os.unix_connect_nonblocking`, `std.os.unix_accept`,
+/// `std.os.unix_pair`, `std.os.unix_pair_nonblocking`, `std.os.unix_peer`,
+/// `std.os.unix_send_with_fds`, `std.os.unix_recv_with_fds`, `std.os.UNIX_MAX_RIGHTS`,
+/// `std.os.current_euid` and `std.os.current_egid`. Every socket call uses the existing linear
+/// [[std.os.Fd]] ownership: a failed call closes the descriptors it opened or received, and the
+/// caller closes each returned descriptor and unlinks a listener's pathname explicitly.
+/// `unix_listen` and `unix_listen_with_mode` never unlink an existing path. On Windows and Wasm,
+/// socket calls fail `ENOSYS` and `current_euid`/`current_egid` return `None`.
 namespace std.os;
 
 /// `AF_UNIX` on macOS and Linux (`1`), matching `std.os.AF_INET`.
 pub const std.os.AF_UNIX: i32 = 1;
 
+/// Maximum number of file descriptors transferable in one `SCM_RIGHTS` operation (`253`, matching
+/// Linux's `SCM_MAX_FD` ceiling; fits in one aligned stack control buffer on Linux and macOS).
+pub const std.os.UNIX_MAX_RIGHTS: u64 = 253u64;
+
 /// Longest pathname a Unix-domain `sockaddr_un` carries with its trailing NUL: `107` on Linux
 /// (`sun_path[108]`) and `103` on macOS (`sun_path[104]`); `0` on unsupported targets.
 pub const std.os.UNIX_PATH_MAX: u64 = match std.os.target() { .Linux => 107, .MacOs => 103, .Windows | .Wasm => 0 };
+
+/// `SCM_RIGHTS` (`<sys/socket.h>`): `1` on Linux and macOS.
+priv const UNIX_SCM_RIGHTS: i32 = 1i32;
+/// `MSG_CTRUNC` (`<sys/socket.h>`): ancillary control data was truncated on `recvmsg`.
+priv const UNIX_MSG_CTRUNC: i32 = match std.os.target() { .Linux => 8i32, .MacOs => 32i32, .Windows | .Wasm => 0i32 };
+/// Linux `MSG_CMSG_CLOEXEC` (`<sys/socket.h>`): sets `FD_CLOEXEC` atomically on received rights.
+priv const UNIX_MSG_CMSG_CLOEXEC: i32 = if std.os.target() is .Linux { 0x4000_0000i32 } else { 0i32 };
 
 /// Linux `SO_PEERCRED` (`<sys/socket.h>`): the kernel's `struct ucred` peer credentials.
 priv const UNIX_SO_PEERCRED: i32 = 17;
@@ -778,4 +790,582 @@ pub fn std.os.current_egid() -> Option<u32> {
     } else {
         .None
     }
+}
+
+/// One `struct iovec` (`{ iov_base, iov_len }`) on 64-bit Linux and macOS.
+@derive(Copy)
+@repr(C)
+priv struct UnixIov1 {
+    priv base: u64,
+    priv len: u64,
+}
+
+/// 64-bit Linux `struct msghdr` (56 bytes).
+@derive(Copy)
+@repr(C)
+priv struct UnixMsgHdrLinux {
+    priv name: u64,
+    priv namelen: u32,
+    priv pad0: u32,
+    priv iov: u64,
+    priv iovlen: u64,
+    priv control: u64,
+    priv controllen: u64,
+    priv flags: i32,
+    priv pad1: i32,
+}
+
+/// 64-bit Darwin `struct msghdr` (48 bytes: `msg_iovlen` is `int`, `msg_controllen` is `socklen_t`).
+@derive(Copy)
+@repr(C)
+priv struct UnixMsgHdrDarwin {
+    priv name: u64,
+    priv namelen: u32,
+    priv pad0: u32,
+    priv iov: u64,
+    priv iovlen: i32,
+    priv pad1: i32,
+    priv control: u64,
+    priv controllen: u32,
+    priv flags: i32,
+}
+
+/// 8-byte-aligned stack ancillary control buffer sized for `UNIX_MAX_RIGHTS` on Linux and macOS
+/// (`CMSG_SPACE(253 * 4)` is `1032` on 64-bit Linux and `1024` on 64-bit macOS, so any valid
+/// `cmsghdr` holds at most 255 4-byte descriptors). Non-`Copy` so calls pass it by borrow.
+@align(8)
+@repr(C)
+priv struct UnixCmsgBuf {
+    priv bytes: [u8; 1032],
+}
+
+/// Raw outcome of one `recvmsg(2)` call before ancillary scanning and validation.
+@derive(Copy)
+priv struct UnixRecvRaw {
+    priv n: i64,
+    priv controllen: u64,
+    priv flags: i32,
+}
+
+/// Result of scanning a `recvmsg(2)` control buffer for `SOL_SOCKET` / `SCM_RIGHTS` descriptors.
+@derive(Copy)
+priv struct UnixRightsScan {
+    priv count: u64,
+    priv overflowed: bool,
+    priv malformed: bool,
+}
+
+@target(os: "linux")
+priv shareable extern service UnixMsgLinuxSys {
+    fn sendmsg(fd: i32, msg: UnixMsgHdrLinux, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg";
+    fn recvmsg(fd: i32, mut msg: UnixMsgHdrLinux, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg";
+}
+
+@target(os: "macos")
+priv shareable extern service UnixMsgDarwinSys {
+    fn sendmsg(fd: i32, msg: UnixMsgHdrDarwin, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg";
+    fn recvmsg(fd: i32, mut msg: UnixMsgHdrDarwin, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg";
+}
+
+@overflow(trap)
+priv fn unix_slice_ptr(s: [u8]) -> u64 = @intrinsic("rt_slice_ptr");
+
+@overflow(trap)
+priv fn unix_slice_ptr_mut(mut s: [u8]) -> u64 = @intrinsic("rt_slice_ptr");
+
+@overflow(trap)
+priv fn unix_iov_addr(iov: UnixIov1) -> u64 = @intrinsic("atomic_addr");
+
+@overflow(trap)
+priv fn unix_cmsg_addr(cmsg: UnixCmsgBuf) -> u64 = @intrinsic("atomic_addr");
+
+@overflow(trap)
+priv fn unix_cmsg_addr_mut(mut cmsg: UnixCmsgBuf) -> u64 = @intrinsic("atomic_addr");
+
+/// Size of `struct cmsghdr`: 16 bytes on 64-bit Linux (`cmsg_len: u64`), 12 on 64-bit Darwin
+/// (`cmsg_len: u32`).
+priv fn unix_cmsg_hdr_len(is_linux: bool) -> u64 {
+    if is_linux { 16u64 } else { 12u64 }
+}
+
+/// `CMSG_ALIGN(len)`: 8-byte alignment on 64-bit Linux, 4-byte (`__DARWIN_ALIGN32`) on macOS.
+priv fn unix_cmsg_align(is_linux: bool, len: u64) -> u64 {
+    if is_linux {
+        if len > std.u64.MAX - 7u64 { std.u64.MAX } else { (len + 7u64) & 0xffff_ffff_ffff_fff8u64 }
+    } else {
+        if len > std.u64.MAX - 3u64 { std.u64.MAX } else { (len + 3u64) & 0xffff_ffff_ffff_fffcu64 }
+    }
+}
+
+/// `CMSG_SPACE(payload_len)` on 64-bit Linux (`16 + align8(l)`) and macOS (`12 + align4(l)`).
+priv fn unix_cmsg_space(is_linux: bool, payload_len: u64) -> u64 {
+    unix_cmsg_hdr_len(is_linux) + unix_cmsg_align(is_linux, payload_len)
+}
+
+/// Encodes one `SOL_SOCKET` / `SCM_RIGHTS` control message carrying `fds` into zeroed `buf`,
+/// returning `CMSG_SPACE(fds.len() * 4)`. Caller guarantees `1 <= fds.len() <= UNIX_MAX_RIGHTS`,
+/// every descriptor is non-negative, and `buf` is zeroed with room for the returned space.
+priv fn unix_encode_rights(is_linux: bool, sol_socket: i32, fds: [std.os.BorrowedFd], mut buf: [u8]) -> u64 {
+    let payload_len: u64 = fds.len() * 4u64
+    let hdr_len: u64 = unix_cmsg_hdr_len(is_linux)
+    let clen: u64 = hdr_len + payload_len
+    let space: u64 = unix_cmsg_space(is_linux, payload_len)
+    if is_linux {
+        std.bytes.store_u64_le_slice(mut buf, 0u64, clen)
+        std.bytes.store_u32_le_slice(mut buf, 8u64, sol_socket.to_u32())
+        std.bytes.store_u32_le_slice(mut buf, 12u64, UNIX_SCM_RIGHTS.to_u32())
+    } else {
+        std.bytes.store_u32_le_slice(mut buf, 0u64, clen.to_u32())
+        std.bytes.store_u32_le_slice(mut buf, 4u64, sol_socket.to_u32())
+        std.bytes.store_u32_le_slice(mut buf, 8u64, UNIX_SCM_RIGHTS.to_u32())
+    }
+    for i in 0u64..fds.len() {
+        std.bytes.store_u32_le_slice(mut buf, hdr_len + i * 4u64, fds[i].raw_fd().to_u32())
+    }
+    space
+}
+
+/// Scans `buf[0..controllen]` for every `SOL_SOCKET` / `SCM_RIGHTS` control message, recording
+/// every non-negative raw descriptor into `raw_fds` in order so callers can adopt or close all of
+/// them on any error. Non-`SCM_RIGHTS` control messages are skipped; invalid header lengths,
+/// non-multiple-of-4 rights payloads, negative descriptors, or trailing unparseable bytes mark
+/// `malformed`.
+priv fn unix_scan_rights(
+    is_linux: bool,
+    sol_socket: i32,
+    buf: [u8],
+    controllen: u64,
+    mut raw_fds: [i32],
+) -> UnixRightsScan {
+    if controllen == 0u64 {
+        return UnixRightsScan { count: 0u64, overflowed: false, malformed: false }
+    }
+    let hdr_len: u64 = unix_cmsg_hdr_len(is_linux)
+    let malformed: bool = controllen > buf.len()
+    let lim: u64 = if controllen > buf.len() { buf.len() } else { controllen }
+    let count: u64 = 0u64
+    let overflowed: bool = false
+    let off: u64 = 0u64
+    while off < lim {
+        if lim - off < hdr_len {
+            malformed = true
+            break
+        }
+        let clen: u64 = if is_linux {
+            std.bytes.load_u64_le(buf, off)
+        } else {
+            std.bytes.load_u32_le(buf, off).to_u64()
+        }
+        let level: i32 = if is_linux {
+            std.bytes.load_u32_le(buf, off + 8u64).to_i32()
+        } else {
+            std.bytes.load_u32_le(buf, off + 4u64).to_i32()
+        }
+        let ctype: i32 = if is_linux {
+            std.bytes.load_u32_le(buf, off + 12u64).to_i32()
+        } else {
+            std.bytes.load_u32_le(buf, off + 8u64).to_i32()
+        }
+        if clen < hdr_len || clen > lim - off {
+            malformed = true
+            break
+        }
+        if level == sol_socket && ctype == UNIX_SCM_RIGHTS {
+            let data_len: u64 = clen - hdr_len
+            if (data_len & 3u64) != 0u64 {
+                malformed = true
+            }
+            let n_here: u64 = data_len / 4u64
+            for i in 0u64..n_here {
+                let raw: i32 = std.bytes.load_u32_le(buf, off + hdr_len + i * 4u64).to_i32()
+                if raw < 0i32 {
+                    malformed = true
+                } else if count < raw_fds.len() {
+                    raw_fds[count] = raw
+                    count += 1u64
+                } else {
+                    overflowed = true
+                }
+            }
+        }
+        let step: u64 = unix_cmsg_align(is_linux, clen)
+        if step < clen {
+            malformed = true
+            break
+        }
+        if step > lim - off {
+            if off + clen != lim {
+                malformed = true
+            }
+            break
+        }
+        off += step
+    }
+    UnixRightsScan { count, overflowed, malformed }
+}
+
+/// Closes every non-negative raw descriptor in `raw_fds[0..count]` on an error cleanup path,
+/// preserving the caller's primary `Errno`.
+priv fn unix_close_raw_fds(raw_fds: [i32], count: u64) needs { std.os.Libc } {
+    for i in 0u64..count {
+        let raw: i32 = raw_fds[i]
+        if raw >= 0i32 {
+            std.os.close_quiet(std.os.from_raw(raw))
+        }
+    }
+}
+
+/// Marks every descriptor in `raw_fds[0..count]` `FD_CLOEXEC` (Darwin path where `recvmsg` lacks
+/// atomic `MSG_CMSG_CLOEXEC`), returning the first failing `errno` if any call fails.
+priv fn unix_set_cloexec_all(raw_fds: [i32], count: u64) -> Option<i32> needs { std.os.Libc } {
+    try {
+        for i in 0u64..count {
+            set_cloexec(raw_fds[i])?
+        }
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(code),
+    }
+}
+
+/// Issues one `sendmsg(2)` call for `head` and optional `cmsg_buf[0..ctrl_len]`, retrying `EINTR`
+/// only before any progress.
+priv fn unix_sendmsg_once(
+    raw_sock: i32,
+    head: [u8],
+    cmsg_buf: UnixCmsgBuf,
+    ctrl_len: u64,
+    has_rights: bool,
+    extra_flags: i32,
+) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let cap: u64 = head.len()
+    let ctrl_ptr: u64 = if ctrl_len > 0u64 { unix_cmsg_addr(cmsg_buf) } else { 0u64 }
+    if std.os.target() is .Linux {
+        let send_flags: i32 = std.os.MSG_NOSIGNAL | extra_flags
+        loop {
+            let iov: UnixIov1 = UnixIov1 { base: unix_slice_ptr(head), len: cap }
+            let msg: UnixMsgHdrLinux = UnixMsgHdrLinux {
+                name: 0u64,
+                namelen: 0u32,
+                pad0: 0u32,
+                iov: unix_iov_addr(iov),
+                iovlen: 1u64,
+                control: ctrl_ptr,
+                controllen: ctrl_len,
+                flags: 0i32,
+                pad1: 0i32,
+            }
+            let got: std.os.Attempt<u64> = try {
+                let r: i64 = provide { UnixMsgLinuxSys } {
+                    UnixMsgLinuxSys.sendmsg(raw_sock, msg, send_flags)?
+                }
+                if r < 0i64 || r.to_u64() > cap || (r == 0i64 && has_rights) {
+                    .Err { code: std.os.EIO }
+                } else {
+                    .Done { value: r.to_u64() }
+                }
+            } catch {
+                std.os.Errno { code } => std.os.interrupted(code),
+            }
+            if std.os.settle(got)? is .Some(value) { break value }
+        }
+    } else if std.os.target() is .MacOs {
+        loop {
+            let iov: UnixIov1 = UnixIov1 { base: unix_slice_ptr(head), len: cap }
+            let msg: UnixMsgHdrDarwin = UnixMsgHdrDarwin {
+                name: 0u64,
+                namelen: 0u32,
+                pad0: 0u32,
+                iov: unix_iov_addr(iov),
+                iovlen: 1i32,
+                pad1: 0i32,
+                control: ctrl_ptr,
+                controllen: ctrl_len.to_u32(),
+                flags: 0i32,
+            }
+            let got: std.os.Attempt<u64> = try {
+                let r: i64 = provide { UnixMsgDarwinSys } {
+                    UnixMsgDarwinSys.sendmsg(raw_sock, msg, extra_flags)?
+                }
+                if r < 0i64 || r.to_u64() > cap || (r == 0i64 && has_rights) {
+                    .Err { code: std.os.EIO }
+                } else {
+                    .Done { value: r.to_u64() }
+                }
+            } catch {
+                std.os.Errno { code } => std.os.interrupted(code),
+            }
+            if std.os.settle(got)? is .Some(value) { break value }
+        }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Issues one `recvmsg(2)` call into `dst` and zeroed `cmsg_buf[0..ctrl_len]`, retrying `EINTR`
+/// only before any progress and re-zeroing `cmsg_buf[0..ctrl_len]` before each retry.
+priv fn unix_recvmsg_once(
+    raw_sock: i32,
+    mut dst: [u8],
+    mut cmsg_buf: UnixCmsgBuf,
+    ctrl_len: u64,
+    extra_flags: i32,
+) -> UnixRecvRaw needs { std.os.Libc } fails { std.os.Errno } {
+    let cap: u64 = dst.len()
+    let retry: bool = false
+    if std.os.target() is .Linux {
+        let recv_flags: i32 = UNIX_MSG_CMSG_CLOEXEC | extra_flags
+        loop {
+            if retry {
+                for i in 0u64..ctrl_len { cmsg_buf.bytes[i] = 0u8 }
+            }
+            retry = true
+            let iov: UnixIov1 = UnixIov1 { base: unix_slice_ptr_mut(mut dst), len: cap }
+            let msg: UnixMsgHdrLinux = UnixMsgHdrLinux {
+                name: 0u64,
+                namelen: 0u32,
+                pad0: 0u32,
+                iov: unix_iov_addr(iov),
+                iovlen: 1u64,
+                control: unix_cmsg_addr_mut(mut cmsg_buf),
+                controllen: ctrl_len,
+                flags: 0i32,
+                pad1: 0i32,
+            }
+            let got: std.os.Attempt<UnixRecvRaw> = try {
+                let r: i64 = provide { UnixMsgLinuxSys } {
+                    UnixMsgLinuxSys.recvmsg(raw_sock, mut msg, recv_flags)?
+                }
+                .Done {
+                    value: UnixRecvRaw { n: r, controllen: msg.controllen, flags: msg.flags },
+                }
+            } catch {
+                std.os.Errno { code } => std.os.interrupted(code),
+            }
+            if std.os.settle(got)? is .Some(value) { break value }
+        }
+    } else if std.os.target() is .MacOs {
+        loop {
+            if retry {
+                for i in 0u64..ctrl_len { cmsg_buf.bytes[i] = 0u8 }
+            }
+            retry = true
+            let iov: UnixIov1 = UnixIov1 { base: unix_slice_ptr_mut(mut dst), len: cap }
+            let msg: UnixMsgHdrDarwin = UnixMsgHdrDarwin {
+                name: 0u64,
+                namelen: 0u32,
+                pad0: 0u32,
+                iov: unix_iov_addr(iov),
+                iovlen: 1i32,
+                pad1: 0i32,
+                control: unix_cmsg_addr_mut(mut cmsg_buf),
+                controllen: ctrl_len.to_u32(),
+                flags: 0i32,
+            }
+            let got: std.os.Attempt<UnixRecvRaw> = try {
+                let r: i64 = provide { UnixMsgDarwinSys } {
+                    UnixMsgDarwinSys.recvmsg(raw_sock, mut msg, extra_flags)?
+                }
+                .Done {
+                    value: UnixRecvRaw { n: r, controllen: msg.controllen.to_u64(), flags: msg.flags },
+                }
+            } catch {
+                std.os.Errno { code } => std.os.interrupted(code),
+            }
+            if std.os.settle(got)? is .Some(value) { break value }
+        }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Receives once into `dst` (`1 <= dst.len() <= std.os.IO_MAX`) and appends at most `max_fds`
+/// newly delivered owned descriptors onto `fds`, closing every delivered descriptor and leaving
+/// `fds` untouched on any failure.
+priv fn unix_recv_slice_with_fds_flags(
+    raw_sock: i32,
+    mut dst: [u8],
+    mut fds: Vec<std.os.Fd>,
+    max_fds: u64,
+    extra_flags: i32,
+) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let is_linux: bool = std.os.target() is .Linux
+    let ctrl_cap_fds: u64 = if max_fds == 0u64 {
+        1u64
+    } else if max_fds > std.os.UNIX_MAX_RIGHTS {
+        std.os.UNIX_MAX_RIGHTS
+    } else {
+        max_fds
+    }
+    let ctrl_len: u64 = unix_cmsg_space(is_linux, ctrl_cap_fds * 4u64)
+    let cmsg_buf: UnixCmsgBuf = UnixCmsgBuf { bytes: [0u8; 1032] }
+    let rx: UnixRecvRaw = unix_recvmsg_once(raw_sock, mut dst, mut cmsg_buf, ctrl_len, extra_flags)?
+    let raw_fds: [i32; 256] = [-1i32; 256]
+    let scan: UnixRightsScan = unix_scan_rights(
+        is_linux,
+        std.os.SOL_SOCKET,
+        cmsg_buf.bytes[0u64..ctrl_len],
+        rx.controllen,
+        mut raw_fds,
+    )
+    let ctrunc: bool = (rx.flags & UNIX_MSG_CTRUNC) != 0i32
+    let bad_ret: bool = rx.n < 0i64 || rx.n.to_u64() > dst.len()
+    let excess_fds: bool = scan.overflowed || scan.count > max_fds
+    let eof_with_rights: bool = rx.n == 0i64 && (scan.count > 0u64 || ctrunc)
+    let fd_vec_overflow: bool = std.u64.MAX - fds.len() < scan.count
+    if bad_ret || ctrunc || excess_fds || scan.malformed || eof_with_rights || fd_vec_overflow {
+        unix_close_raw_fds(raw_fds, scan.count)
+        if ctrunc || excess_fds {
+            fail std.os.Errno { code: std.os.EMSGSIZE }
+        } else if scan.malformed || eof_with_rights {
+            fail std.os.Errno { code: std.os.EPROTO }
+        } else if bad_ret {
+            fail std.os.Errno { code: std.os.EIO }
+        } else {
+            fail std.os.Errno { code: std.os.ENOMEM }
+        }
+    }
+    if !is_linux && scan.count > 0u64 {
+        if unix_set_cloexec_all(raw_fds, scan.count) is .Some(code) {
+            unix_close_raw_fds(raw_fds, scan.count)
+            fail std.os.Errno { code }
+        }
+    }
+    if scan.count > 0u64 {
+        fds.reserve(scan.count)
+    }
+    for i in 0u64..scan.count {
+        fds.push_linear(std.os.from_raw(raw_fds[i]))
+    }
+    rx.n.to_u64()
+}
+
+/// Home-namespace body of [[std.unix_send_with_fds_flags]].
+priv fn unix_send_with_fds_impl(
+    fd: std.os.Fd,
+    bytes: [u8],
+    fds: [std.os.BorrowedFd],
+    extra_flags: i32,
+) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let raw_sock: i32 = fd.borrow().raw_fd()
+    if raw_sock < 0i32 { fail std.os.Errno { code: std.os.EBADF } }
+    if fds.len() > std.os.UNIX_MAX_RIGHTS { fail std.os.Errno { code: std.os.EINVAL } }
+    if bytes.len() == 0u64 {
+        if fds.len() > 0u64 { fail std.os.Errno { code: std.os.EINVAL } }
+        return 0u64
+    }
+    for bfd in fds {
+        if bfd.raw_fd() < 0i32 { fail std.os.Errno { code: std.os.EBADF } }
+    }
+    let cap: u64 = std.os.io_end(0u64, bytes.len())
+    let head: [u8] = bytes[0u64..cap]
+    let cmsg_buf: UnixCmsgBuf = UnixCmsgBuf { bytes: [0u8; 1032] }
+    let is_linux: bool = std.os.target() is .Linux
+    let ctrl_len: u64 = if fds.len() > 0u64 {
+        unix_encode_rights(is_linux, std.os.SOL_SOCKET, fds, mut cmsg_buf.bytes)
+    } else {
+        0u64
+    }
+    unix_sendmsg_once(raw_sock, head, cmsg_buf, ctrl_len, fds.len() > 0u64, extra_flags)?
+}
+
+/// Package-internal `sendmsg` entry point with `extra_flags` (e.g. `MSG_DONTWAIT`) for
+/// `std.sys.Unix.Live`.
+priv fn std.unix_send_with_fds_flags(
+    fd: std.os.Fd,
+    bytes: [u8],
+    fds: [std.os.BorrowedFd],
+    extra_flags: i32,
+) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    unix_send_with_fds_impl(fd, bytes, fds, extra_flags)?
+}
+
+/// Package-internal `recvmsg` entry point with `extra_flags` (e.g. `MSG_DONTWAIT`) for
+/// `std.sys.Unix.Live`.
+priv fn std.unix_recv_with_fds_flags(
+    fd: std.os.Fd,
+    mut into: std.bytes.Bytes,
+    mut fds: Vec<std.os.Fd>,
+    max_bytes: u64,
+    max_fds: u64,
+    extra_flags: i32,
+) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    std.bytes.unix_recv_with_fds_impl(fd, mut into, mut fds, max_bytes, max_fds, extra_flags)?
+}
+
+/// Home-namespace body of [[std.unix_recv_with_fds_flags]]: receives straight into `into`'s spare
+/// tail without zero-filling and commits `into.len` only once bytes and descriptors both succeed.
+priv fn std.bytes.unix_recv_with_fds_impl(
+    fd: std.os.Fd,
+    mut into: std.bytes.Bytes,
+    mut fds: Vec<std.os.Fd>,
+    max_bytes: u64,
+    max_fds: u64,
+    extra_flags: i32,
+) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
+    if max_bytes == 0u64 { fail std.os.Errno { code: std.os.EINVAL } }
+    let raw_sock: i32 = fd.borrow().raw_fd()
+    if raw_sock < 0i32 { fail std.os.Errno { code: std.os.EBADF } }
+    let cap: u64 = std.os.io_end(0u64, max_bytes)
+    let start: u64 = into.len
+    if std.u64.MAX - start < cap { fail std.os.Errno { code: std.os.ENOMEM } }
+    into.reserve(cap)
+    let n: u64 = unix_recv_slice_with_fds_flags(
+        raw_sock,
+        mut into.data.slice_u8_mut(start, start + cap),
+        mut fds,
+        max_fds,
+        extra_flags,
+    )?
+    into.len = start + n
+    n
+}
+
+/// Sends `bytes` (clamped to `std.os.IO_MAX`) with borrowed `SCM_RIGHTS` file descriptors `fds`
+/// over Unix-domain stream socket `fd` in a single `sendmsg(2)` call, retrying `EINTR` only before
+/// any progress.
+///
+/// Outgoing descriptors are borrowed and never consumed or closed. Sending one or more descriptors
+/// requires at least one payload byte (`EINVAL` otherwise); empty `bytes` with empty `fds` returns
+/// `0` without issuing a syscall, and empty `fds` with non-empty `bytes` sends bytes alone.
+/// More than [[std.os.UNIX_MAX_RIGHTS]] descriptors fails `EINVAL`; negative descriptors fail
+/// `EBADF`. A positive return count `n` means the kernel accepted the entire `fds` batch once
+/// even on a short write (`n < bytes.len()`), so callers must send only `bytes[n..]` without
+/// re-attaching `fds`. Failing with `EAGAIN` (non-blocking socket full) transfers neither bytes
+/// nor descriptors. Suppresses `SIGPIPE` (`MSG_NOSIGNAL` on Linux; `SO_NOSIGPIPE` on Darwin
+/// sockets created by `std.os.unix_*`). Fails `ENOSYS` on Windows and Wasm.
+pub fn std.os.unix_send_with_fds(
+    fd: std.os.Fd,
+    bytes: [u8],
+    fds: [std.os.BorrowedFd],
+) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    std.unix_send_with_fds_flags(fd, bytes, fds, 0i32)?
+}
+
+/// Receives up to `min(max_bytes, std.os.IO_MAX)` new bytes onto the end of `into` and up to
+/// `max_fds` newly delivered owned `SCM_RIGHTS` descriptors onto the end of `fds` in order from
+/// Unix-domain stream socket `fd` in a single `recvmsg(2)` call, retrying `EINTR` only before any
+/// progress. Returns the number of newly appended bytes (`0` unambiguously denotes peer EOF).
+///
+/// Rejects `max_bytes == 0` with `EINVAL` so a zero budget cannot be mistaken for EOF, and rejects
+/// a negative socket with `EBADF`. Sets `FD_CLOEXEC` atomically via `MSG_CMSG_CLOEXEC` on Linux
+/// and via `fcntl(F_SETFD, FD_CLOEXEC)` before returning on macOS (note Darwin's post-`recvmsg`
+/// window if another thread concurrently calls `fork`+`exec`). Control buffer sizing is bounded by
+/// [[std.os.UNIX_MAX_RIGHTS]]. Passing `max_fds == 0` probes for incoming rights rather than
+/// silently discarding them, and alignment-padded control buffers that deliver more than `max_fds`
+/// descriptors without setting `MSG_CTRUNC` are still rejected. On `MSG_CTRUNC`, excess rights
+/// (`EMSGSIZE`), malformed control data or rights on a zero-byte read (`EPROTO`), or any
+/// post-receive failure, every newly delivered descriptor is closed and `into` and `fds` keep
+/// their prior contents unchanged; because the kernel byte stream may already have advanced on
+/// truncation or excess rights, callers must disconnect. Fails `ENOSYS` on Windows and Wasm.
+pub fn std.os.unix_recv_with_fds(
+    fd: std.os.Fd,
+    mut into: std.bytes.Bytes,
+    mut fds: Vec<std.os.Fd>,
+    max_bytes: u64,
+    max_fds: u64,
+) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    std.unix_recv_with_fds_flags(fd, mut into, mut fds, max_bytes, max_fds, 0i32)?
 }
